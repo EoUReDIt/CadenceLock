@@ -1,0 +1,6 @@
+{
+  "name": "CadenceLock",
+  "description": "Zero-drift voice cloning narration studio engineered with hardware-first WebCodecs encoding, F0 pitch stabilization, pooled buffer discipline, and OPFS streaming.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
