@@ -28,33 +28,88 @@ const TENS = [
 ];
 
 function numberToWords(n: number): string {
-  if (!Number.isFinite(n) || n < 0) return String(n);
+  if (!Number.isSafeInteger(n) || n < 0) return String(n);
   if (n < 20) return ONES[n];
   if (n < 100) {
     const t = Math.floor(n / 10);
     const o = n % 10;
     return o === 0 ? TENS[t] : `${TENS[t]}-${ONES[o]}`;
   }
-  if (n >= 1900 && n <= 2099) {
-    const hi = Math.floor(n / 100);
-    const lo = n % 100;
-    if (lo === 0) return `${numberToWords(hi)} hundred`;
-    if (lo < 10) return `${numberToWords(hi)} oh ${ONES[lo]}`;
-    return `${numberToWords(hi)} ${numberToWords(lo)}`;
-  }
   if (n < 1000) {
     const h = Math.floor(n / 100);
     const rem = n % 100;
     return rem === 0 ? `${ONES[h]} hundred` : `${ONES[h]} hundred ${numberToWords(rem)}`;
   }
-  if (n < 1000000) {
+  if (n < 1_000_000) {
     const th = Math.floor(n / 1000);
     const rem = n % 1000;
     return rem === 0
       ? `${numberToWords(th)} thousand`
       : `${numberToWords(th)} thousand ${numberToWords(rem)}`;
   }
+  if (n < 1_000_000_000) {
+    const mi = Math.floor(n / 1_000_000);
+    const rem = n % 1_000_000;
+    return rem === 0
+      ? `${numberToWords(mi)} million`
+      : `${numberToWords(mi)} million ${numberToWords(rem)}`;
+  }
   return String(n);
+}
+
+/**
+ * Reads a standalone 4-digit integer the way narrators read calendar years
+ * ("nineteen eighty-four", "two thousand five", "twenty twenty-six").
+ * Returns null when the value is not in the 1100–2099 year-style range.
+ */
+function yearToWords(n: number): string | null {
+  if (n < 1100 || n > 2099) return null;
+  // 2000–2009 are read "two thousand", "two thousand five", never "twenty oh five".
+  if (n >= 2000 && n <= 2009) return numberToWords(n);
+  const hi = Math.floor(n / 100);
+  const lo = n % 100;
+  if (lo === 0) return `${numberToWords(hi)} hundred`;
+  if (lo < 10) return `${numberToWords(hi)} oh ${ONES[lo]}`;
+  return `${numberToWords(hi)} ${numberToWords(lo)}`;
+}
+
+/** Expands a bare integer string, treating plausible 4-digit years as years. */
+function integerToWords(digits: string): string {
+  const parsed = Number(digits);
+  if (!Number.isSafeInteger(parsed)) return digits;
+  // Only year-style read plain 4-digit tokens without a leading zero (not "1,984").
+  if (digits.length === 4 && digits[0] !== '0' && parsed >= 1900) {
+    return yearToWords(parsed) ?? numberToWords(parsed);
+  }
+  return numberToWords(parsed);
+}
+
+/**
+ * Words that end in a period but do not end a sentence. Splitting after these produced
+ * orphan chunks such as "Doctor" synthesized alone with a sentence pause after it.
+ */
+const NON_TERMINAL_ABBREVIATION = /(?:\b(?:Dr|Mr|Mrs|Ms|Prof|St|Jr|Sr|[Vv]s)\.|\b[Ee]\.[Gg]\.|\b[Ii]\.[Ee]\.|(?:^|\s)[A-Z]\.)$/;
+
+/**
+ * Splits a paragraph into sentences at terminal punctuation followed by whitespace,
+ * re-joining fragments that end in a known abbreviation or single-letter initial.
+ */
+export function splitSentences(paragraph: string): string[] {
+  const pieces = paragraph
+    .split(/(?<=[.!?])\s+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const sentences: string[] = [];
+  let acc = '';
+  for (const piece of pieces) {
+    acc = acc ? `${acc} ${piece}` : piece;
+    if (!NON_TERMINAL_ABBREVIATION.test(acc)) {
+      sentences.push(acc);
+      acc = '';
+    }
+  }
+  if (acc) sentences.push(acc);
+  return sentences;
 }
 
 /**
@@ -66,11 +121,18 @@ export function normalizeNarrationText(input: string): string {
   for (const [pattern, replacement] of ABBREVIATIONS) {
     out = out.replace(pattern, replacement);
   }
-  // Expand standalone integers up to 6 digits
-  out = out.replace(/\b(\d{1,6})\b/g, (_, digits: string) => {
-    const parsed = parseInt(digits, 10);
-    return Number.isNaN(parsed) ? digits : numberToWords(parsed);
+  // Comma-grouped thousands ("1,200" / "1,250,000") → plain integers before expansion
+  out = out.replace(/\b\d{1,3}(?:,\d{3})+\b/g, (grouped) => {
+    const digits = grouped.replace(/,/g, '');
+    return numberToWords(Number(digits));
   });
+  // Decimals ("3.5", "44.1", "0.05") → "three point five"; skips dotted versions like 1.2.3
+  out = out.replace(/(?<![\d.])(\d+)\.(\d+)(?!\.?\d)/g, (_, whole: string, frac: string) => {
+    const fracWords = frac.split('').map((d) => ONES[Number(d)]).join(' ');
+    return `${integerToWords(whole)} point ${fracWords}`;
+  });
+  // Standalone integers up to 9 digits (4-digit values in 1900–2099 read as years)
+  out = out.replace(/\b(\d{1,9})\b/g, (_, digits: string) => integerToWords(digits));
   return out;
 }
 
@@ -110,11 +172,8 @@ export function parseManuscriptToChunks(
 
   chapters.forEach((chapter, chapterIndex) => {
     chapter.paragraphs.forEach((paragraph) => {
-      // Split sentences preserving punctuation
-      const sentences = paragraph
-        .split(/(?<=[.!?])\s+/)
-        .map((s) => s.trim())
-        .filter(Boolean);
+      // Split sentences preserving punctuation (abbreviation-aware)
+      const sentences = splitSentences(paragraph);
 
       sentences.forEach((sentence, sentenceIdx) => {
         const words = sentence.split(/\s+/);
