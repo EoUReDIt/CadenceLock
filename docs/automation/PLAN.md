@@ -51,6 +51,33 @@ test (or a probe run) first. Then it was fixed and the test turned green.
 - **Plan:** A borrow stays active until the async task's promise settles. An overlapping borrow throws, which enforces concurrency = 1. If `onDispose` throws, the error is attached as `cause` on the `StallTimeoutError`.
 - **Tests:** `tests/bufferPool.test.ts`
 
+## Bug Cycle 2
+
+| ID | Severity | Area | Status |
+|----|----------|------|--------|
+| BUG-08 | High | `dsp.ts` `stabilizePitchBaseline`: the "correction" moved pitch away from the target | Fixed |
+| BUG-09 | High | `dsp.ts` `detectPitchYin`: a stale buffer read biased F0 upward by up to ~11% | Fixed |
+| BUG-10 | Medium | `dsp.ts` `extractAnchorFromFile`: an MP4/MOV with `moov` after the 6 MB probe slice cannot be decoded | Planned |
+| BUG-11 | Low | `dsp.ts` `computeWaveformPeaks`: trailing samples are dropped when the length is not a multiple of `bins` | Planned |
+
+### BUG-08: Pitch stabilizer made drift worse
+- **Symptom:** A 170 Hz chunk with a 140 Hz target came out at **89.6 Hz**. The first 6 ms was faded to 13% of the input level, and the last 6 ms was silent. Under Architecture B the voice-drift gate **failed** (±9.2 Hz against the ±8 Hz limit).
+- **Root cause:** The granular resampler read each Hann grain at `pos + i·ratio`, but placed grains at a fixed hop with no phase alignment. The hop-rate amplitude modulation and phase breaks destroyed the periodicity, so YIN then read a sub-harmonic.
+- **Fix:** Added `pitchShiftPreservingDuration()`. It time-stretches by the ratio with WSOLA, which aligns each grain to its neighbor by cross-correlation within ±half the longest pitch period. It then resamples back to the original length, and normalizes by the summed window weights so no edge is faded or left silent.
+- **Tests:** `tests/pitchStabilizer.test.ts` checks shift accuracy at 0.86, 1.07 and 1.16, edge levels, correction direction, and that the Architecture B gate passes.
+
+### BUG-09: YIN read pitch too high
+- **Symptom:** 80 Hz read as 89.5 Hz, 100 Hz as 111 Hz and 130 Hz as 144 Hz. Every F0 metric was skewed, including the anchor baseline and the drift gate, which showed ±7.54 Hz where the truth is ±2.73 Hz.
+- **Root cause:** The local-minimum descent compared `cmndf[tau + 1]` before computing it for the current frame. The buffer is reused across frames, so the comparison used a stale value, the descent stopped early, the chosen lag was too short, and F0 came out too high. Parabolic interpolation also used that stale neighbor.
+- **Fix:** Compute `cmndf[tau + 1]` first, then compare.
+- **Tests:** `tests/pitchDetection.test.ts` checks 80–300 Hz within 1% for sine and harmonic tones, and within the ±2 Hz vibrato depth.
+
+### BUG-10: Plan
+`File.slice(0, 6 MB)` cuts off a trailing `moov`, which is common in phone MP4/MOV recordings, so `decodeAudioData` rejects the slice. If decoding the slice fails and the file is larger than the slice, retry with the whole file up to a 64 MB cap. Above the cap, throw a clear error that tells the user to trim or convert the file. Test with a mocked `AudioContext` whose decode rejects truncated buffers.
+
+### BUG-11: Plan
+Use bin boundaries `floor(i·len/bins)` so every sample falls in exactly one bin. Test with a peak in the last sample and with lengths below and above `bins`.
+
 ## Improvement Cycle
 
 | ID | Area | Status |

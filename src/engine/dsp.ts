@@ -77,17 +77,25 @@ export function detectPitchYin(
       cmndf[tau] = runningSum > 1e-12 ? (diff[tau] * tau) / runningSum : 1;
 
       if (tau >= minLag && cmndf[tau] < threshold) {
-        while (tau + 1 <= maxLag && cmndf[tau + 1] < cmndf[tau]) {
-          tau++;
+        // Descend to the local minimum. cmndf[tau + 1] must be computed for THIS frame
+        // before it is compared: the buffer is reused across frames, and comparing against
+        // a stale value stopped the descent early, picking too short a lag (F0 read high).
+        while (tau + 1 <= maxLag) {
+          const next = tau + 1;
           let s2 = 0;
-          const lim2 = frameSize - tau;
+          const lim2 = frameSize - next;
           for (let j = 0; j < lim2; j += 2) {
-            const delta = pcm[offset + j] - pcm[offset + j + tau];
+            const delta = pcm[offset + j] - pcm[offset + j + next];
             s2 += delta * delta;
           }
-          diff[tau] = s2;
+          diff[next] = s2;
           runningSum += s2;
-          cmndf[tau] = runningSum > 1e-12 ? (diff[tau] * tau) / runningSum : 1;
+          cmndf[next] = runningSum > 1e-12 ? (diff[next] * next) / runningSum : 1;
+          if (cmndf[next] < cmndf[tau]) {
+            tau = next;
+          } else {
+            break; // cmndf[tau + 1] is fresh, so parabolic interpolation below is valid
+          }
         }
         bestLag = tau;
         break;
@@ -552,9 +560,89 @@ export function generateDemoReferenceVoice(
 }
 
 /**
+ * WSOLA (Waveform-Similarity Overlap-Add) time stretch: changes duration by `stretch`
+ * without changing pitch. Each analysis frame is shifted by up to ±half the longest
+ * expected pitch period so it lines up in phase with the natural continuation of the
+ * previous frame, which keeps periodic (voiced) signals coherent across frame joins.
+ */
+function wsolaTimeStretch(pcm: Float32Array, sampleRate: number, stretch: number): Float32Array {
+  const outLen = Math.max(1, Math.round(pcm.length * stretch));
+  const frame = Math.max(64, Math.round(sampleRate * 0.03));
+  const hopOut = Math.floor(frame / 2);
+  const hopIn = hopOut / stretch;
+  const tolerance = Math.ceil(sampleRate / 75 / 2); // half the period of the lowest F0
+  const corrLen = hopOut; // overlap region that has to match
+  const corrStride = 3;
+  const deltaStride = 2;
+
+  const out = new Float32Array(outLen);
+  const weight = new Float32Array(outLen);
+  const window = new Float32Array(frame);
+  for (let i = 0; i < frame; i++) window[i] = 0.5 * (1 - Math.cos((2 * Math.PI * i) / frame));
+  const at = (i: number) => (i >= 0 && i < pcm.length ? pcm[i] : 0);
+
+  let prevStart = 0;
+  for (let k = 0; k * hopOut < outLen; k++) {
+    let start = Math.round(k * hopIn);
+    if (k > 0) {
+      // Natural continuation of the previously chosen frame.
+      const target = prevStart + hopOut;
+      let best = start;
+      let bestScore = -Infinity;
+      for (let d = -tolerance; d <= tolerance; d += deltaStride) {
+        const cand = start + d;
+        let score = 0;
+        for (let j = 0; j < corrLen; j += corrStride) score += at(cand + j) * at(target + j);
+        if (score > bestScore) {
+          bestScore = score;
+          best = cand;
+        }
+      }
+      start = best;
+    }
+    const outPos = k * hopOut;
+    for (let i = 0; i < frame && outPos + i < outLen; i++) {
+      out[outPos + i] += at(start + i) * window[i];
+      weight[outPos + i] += window[i];
+    }
+    prevStart = start;
+  }
+
+  // Normalize by the summed window so edges are neither faded in nor left silent.
+  for (let i = 0; i < outLen; i++) {
+    if (weight[i] > 1e-3) out[i] /= weight[i];
+  }
+  return out;
+}
+
+/**
+ * Shifts pitch by `factor` (e.g. 0.9 = 10% lower) while keeping the exact sample count:
+ * WSOLA-stretch the duration by `factor` (pitch unchanged), then resample back to the
+ * original length (pitch × factor, duration restored).
+ */
+export function pitchShiftPreservingDuration(
+  pcm: Float32Array,
+  sampleRate: number,
+  factor: number
+): Float32Array {
+  if (factor === 1 || pcm.length === 0) return pcm;
+  const stretched = wsolaTimeStretch(pcm, sampleRate, factor);
+  const out = new Float32Array(pcm.length);
+  const last = stretched.length - 1;
+  for (let i = 0; i < out.length; i++) {
+    const src = Math.min(last, i * factor);
+    const i0 = Math.floor(src);
+    const i1 = Math.min(last, i0 + 1);
+    const frac = src - i0;
+    out[i] = stretched[i0] + (stretched[i1] - stretched[i0]) * frac;
+  }
+  return out;
+}
+
+/**
  * SoundTools.io Pattern: Pitch-Contour Baseline Stabilizer.
- * Detects chunk F0 deviation from the Canonical Anchor and smoothly resamples/biases
- * pitch back inside the ±maxDriftHz stability corridor.
+ * Detects chunk F0 deviation from the Canonical Anchor and shifts pitch back toward the
+ * target (duration preserved) inside the ±maxDriftHz stability corridor.
  */
 export function stabilizePitchBaseline(
   pcm: Float32Array,
@@ -568,25 +656,9 @@ export function stabilizePitchBaseline(
     return { stabilized: pcm, measuredF0Hz: medianF0Hz };
   }
 
-  // Compute gentle pitch correction ratio toward target baseline
+  // Gentle correction ratio toward the target baseline (at most ±14–16%)
   const ratio = Math.max(0.86, Math.min(1.16, targetF0Hz / Math.max(70, medianF0Hz)));
-  const out = new Float32Array(pcm.length);
-
-  // Overlap-add granular pitch-preserving length stabilization
-  const grainSize = Math.floor(sampleRate * 0.028);
-  const hopOut = Math.floor(grainSize / 2);
-  for (let pos = 0; pos + grainSize < pcm.length; pos += hopOut) {
-    for (let i = 0; i < grainSize; i++) {
-      const w = 0.5 * (1 - Math.cos((2 * Math.PI * i) / (grainSize - 1)));
-      const srcIdx = pos + i * ratio;
-      const idx0 = Math.floor(srcIdx);
-      const frac = srcIdx - idx0;
-      const s0 = idx0 >= 0 && idx0 < pcm.length ? pcm[idx0] : 0;
-      const s1 = idx0 + 1 >= 0 && idx0 + 1 < pcm.length ? pcm[idx0 + 1] : 0;
-      out[pos + i] += (s0 + (s1 - s0) * frac) * w;
-    }
-  }
-
+  const out = pitchShiftPreservingDuration(pcm, sampleRate, ratio);
   const remeasured = detectPitchYin(out, sampleRate).medianF0Hz;
   return { stabilized: out, measuredF0Hz: remeasured };
 }
