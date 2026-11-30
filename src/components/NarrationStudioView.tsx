@@ -406,8 +406,18 @@ export function NarrationStudioView({
             'Automatic fallback to lossless OPFS PCM WAV completed cleanly with zero dropped audio.',
         });
       }
+      if (res.chapterWarning) {
+        onDiagnosticEvent({
+          id: `diag-${Date.now()}-chapters`,
+          timestamp: new Date().toLocaleTimeString(),
+          severity: 'Moderate',
+          stage: 'Stage 4 · Chapter Markers',
+          message: res.chapterWarning,
+          suggestedFix: 'The audio exported correctly; re-export, or add chapters with an external tagger.',
+        });
+      }
       setStatusMessage(
-        `Exported ${res.fileName} (${(res.bytesWritten / 1024).toFixed(1)} KB, ${res.chapters.length} chapter markers${res.usedOpfs ? ', written to OPFS' : ''}).`
+        `Exported ${res.fileName} (${(res.bytesWritten / 1024).toFixed(1)} KB, ${res.chapters.length} chapter markers${res.chaptersEmbedded ? ' embedded' : ''}${res.usedOpfs ? ', written to OPFS' : ''}).`
       );
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Export stream failed';

@@ -2,6 +2,7 @@
 import type { ExportChapterMarker, ExportResult, PipelineConfig } from './types';
 import { SharedChunkBufferPool } from './bufferPool';
 import { encodePcmToWavBlob, TARGET_SAMPLE_RATE } from './dsp';
+import { addChaptersToMp4Buffer, buildChapteredMoov } from './mp4Chapters';
 
 export interface EncoderCapabilityProbe {
   webCodecsAvailable: boolean;
@@ -247,6 +248,7 @@ export async function exportAudiobookStream(
         ? 'mp4'
         : 'm4a';
   const fileName = `cadencelock_narration_${Date.now()}.${format}`;
+  const wantsChapters = format === 'm4b' && chapters.length > 0;
   const threshold = config.backpressureThreshold;
   const lowWaterMark = Math.max(4, Math.floor(threshold / 2));
 
@@ -292,7 +294,8 @@ export async function exportAudiobookStream(
       numberOfChannels: 1,
       sampleRate,
     },
-    fastStart: usedOpfs ? false : 'in-memory',
+    // Chaptered .m4b needs moov last so the chapter list can be added without moving samples.
+    fastStart: usedOpfs || wantsChapters ? false : 'in-memory',
   });
 
   let encodeError: Error | null = null;
@@ -434,14 +437,47 @@ export async function exportAudiobookStream(
   }
 
   let finalBlob: Blob;
+  let chaptersEmbedded = false;
+  let chapterWarning: string | undefined;
   if (usedOpfs && opfsWritable && opfsFileHandle) {
     await opfsWritable.close();
+    if (wantsChapters) {
+      try {
+        const written = await opfsFileHandle.getFile();
+        const { offset, moov } = await buildChapteredMoov(
+          async (o, l) => new Uint8Array(await written.slice(o, o + l).arrayBuffer()),
+          written.size,
+          chapters
+        );
+        // Rewrite only the trailing moov in place; mdat and sample offsets are untouched.
+        const patch = await opfsFileHandle.createWritable({ keepExistingData: true });
+        try {
+          await patch.write({ type: 'write', position: offset, data: new Uint8Array(moov) });
+          await patch.close();
+          chaptersEmbedded = true;
+        } catch (err) {
+          await patch.abort().catch(() => undefined);
+          throw err;
+        }
+      } catch (err) {
+        chapterWarning = `Chapter markers not embedded: ${err instanceof Error ? err.message : String(err)}`;
+      }
+    }
     const opfsFile = await opfsFileHandle.getFile();
     // File is a disk-backed Blob: re-slice to set the MIME type without pulling the whole
     // audiobook into heap memory (the previous arrayBuffer() copy defeated OPFS streaming).
     finalBlob = opfsFile.slice(0, opfsFile.size, 'audio/mp4');
   } else {
-    finalBlob = new Blob([arrayBufferTarget.buffer], { type: 'audio/mp4' });
+    let bytes: ArrayBuffer | Uint8Array<ArrayBuffer> = arrayBufferTarget.buffer;
+    if (wantsChapters) {
+      try {
+        bytes = (await addChaptersToMp4Buffer(arrayBufferTarget.buffer, chapters)) as Uint8Array<ArrayBuffer>;
+        chaptersEmbedded = true;
+      } catch (err) {
+        chapterWarning = `Chapter markers not embedded: ${err instanceof Error ? err.message : String(err)}`;
+      }
+    }
+    finalBlob = new Blob([bytes], { type: 'audio/mp4' });
   }
 
   onProgress?.(100, 0);
@@ -460,6 +496,8 @@ export async function exportAudiobookStream(
     backpressurePauses,
     fallbackTriggered: false,
     chapters,
+    chaptersEmbedded,
+    chapterWarning,
     downloadUrl: URL.createObjectURL(finalBlob),
     blob: finalBlob,
     exportedAt: new Date().toLocaleTimeString(),

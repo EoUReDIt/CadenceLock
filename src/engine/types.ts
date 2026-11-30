@@ -103,6 +103,10 @@ export interface ExportResult {
   fallbackTriggered: boolean;
   fallbackReason?: string;
   chapters: ExportChapterMarker[];
+  /** True when the chapter list was written into the container (`.m4b` udta/chpl). */
+  chaptersEmbedded?: boolean;
+  /** Why chapters could not be embedded, when chaptersEmbedded is false for an `.m4b`. */
+  chapterWarning?: string;
   downloadUrl: string;
   blob: Blob;
   exportedAt: string;

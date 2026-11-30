@@ -55,13 +55,16 @@ test (or a probe run) first. Then it was fixed and the test turned green.
 |----|------|--------|
 | IMP-01 | CI pipeline (`.github/workflows/ci.yml`): typecheck, tests, both quality gates, build | Done |
 | IMP-02 | Package identity: `react-example@0.0.0` → `cadencelock@0.1.0` (SemVer); one-shot `npm run verify` | Done |
-| IMP-03 | `.m4b` chapter markers: the README promises them, but `mp4-muxer` writes no chapter atoms. Either add a `chpl`/QuickTime chapter track after finalize, or correct the README. | Open |
+| IMP-03 | `.m4b` chapter markers: the README promises them, but `mp4-muxer` writes no chapter atoms. Either add a `chpl`/QuickTime chapter track after finalize, or correct the README. | Done |
 | IMP-04 | Long clauses: chunks over `maxWordsPerChunk` without commas are not hard-split, and synthesis clamps duration to 18 s. As a result `estimatedWpm` overstates the real pace. Hard-split on word count, and derive WPM from the real duration. | Done |
-| IMP-05 | Bundle is 528 kB: lazy-load the non-studio workspaces with `React.lazy`. | Open |
-| IMP-06 | `masterChunkChain` de-esser uses a fixed `lpCoeff` (0.62), which is only valid at 48 kHz. Derive it from `sampleRate`. | Open |
+| IMP-05 | Bundle is 528 kB: lazy-load the non-studio workspaces with `React.lazy`. | Done |
+| IMP-06 | `masterChunkChain` de-esser uses a fixed `lpCoeff` (0.62), which is only valid at 48 kHz. Derive it from `sampleRate`. | Done |
 
-### Implementation plan for open items
-1. ~~**IMP-04**~~ Done: word-window hard split in `parseManuscriptToChunks`; `estimatedWpm` is now computed from the rendered duration. Tests are in `tests/scriptNormalizer.test.ts` and `tests/synthesis.test.ts`.
-2. **IMP-06:** `lpCoeff = 1 - Math.exp(-2π·fc/sampleRate)` with `fc ≈ 6200`. Add a test that the 48 kHz output is unchanged within tolerance.
-3. **IMP-05:** `React.lazy` + `Suspense` for `DecisionCardsView`, `ActionPlanView`, `VerificationSuiteView` and `BugTriageView` in `App.tsx`. Check that the build warning is gone.
-4. **IMP-03:** Spike `mp4-muxer` chapter support first. If there is none, post-process the finalized buffer to add a Nero `chpl` atom in `udta`, or correct the README.
+### Results for the second cycle
+1. **IMP-04:** Done. A word-window hard split in `parseManuscriptToChunks`. `estimatedWpm` is computed from the rendered duration.
+2. **IMP-06:** Done. The de-esser now splits at a fixed frequency: `DE_ESSER_SPLIT_HZ` ≈ 7.39 kHz, which is exactly the old coefficient of 0.62 at 48 kHz. That keeps 48 kHz output identical, while `deEsserLowpassCoeff(sampleRate)` derives the coefficient for any other rate. Tests are in `tests/mastering.test.ts`.
+3. **IMP-05:** Done. The four secondary views load with `React.lazy`, and `lamejs` and `mp4-muxer` are imported dynamically on their export paths. The entry chunk dropped from 528 kB to about 300 kB, and the size warning is gone. The browser smoke test passed: every tab renders and an MP3 export works.
+4. **IMP-03:** Done. A new module, `src/engine/mp4Chapters.ts`, writes a Nero `chpl` list into `moov/udta`. Chaptered `.m4b` files are now muxed with `moov` last (`fastStart: false`), so only the trailing `moov` is rewritten and no `stco` offsets move. On OPFS, the file is patched in place with `createWritable({ keepExistingData: true })`. If injection fails, the export still succeeds, and `chapterWarning` reports why in a diagnostic event. Tests in `tests/mp4Chapters.test.ts` include **ffprobe reading back the chapter list** from a real mp4-muxer file. The test is skipped where ffprobe is not installed.
+   - Not exercised here: the browser OPFS patch path. Headless Chromium has no AAC encoder, so verify a `.m4b` export in desktop Chrome by opening it in VLC or Apple Books, or by running `ffprobe -show_chapters`.
+
+No improvement items are open. The next cycle starts with a fresh bug sweep.
