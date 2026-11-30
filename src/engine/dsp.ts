@@ -592,6 +592,18 @@ export function stabilizePitchBaseline(
 }
 
 /**
+ * Split frequency of the de-esser's one-pole low-pass. Chosen so that the coefficient at
+ * 48 kHz is exactly the previously hard-coded 0.62 (fc = -ln(0.38)·48000 / 2π ≈ 7.39 kHz),
+ * keeping 48 kHz output bit-identical while other rates now split at the same frequency.
+ */
+export const DE_ESSER_SPLIT_HZ = (-Math.log(1 - 0.62) * 48000) / (2 * Math.PI);
+
+/** One-pole low-pass coefficient a = 1 − e^(−2π·fc/fs) for the de-esser split. */
+export function deEsserLowpassCoeff(sampleRate: number): number {
+  return 1 - Math.exp((-2 * Math.PI * DE_ESSER_SPLIT_HZ) / sampleRate);
+}
+
+/**
  * PenguinCut §5 Deterministic Post-Synthesis Mastering Bus:
  * - Soft 5–8 kHz de-esser attenuation
  * - Exact integrated LUFS gain normalization (-18 or -16 LUFS)
@@ -608,10 +620,10 @@ export function masterChunkChain(
   const out = new Float32Array(pcm.length);
   out.set(pcm);
 
-  // 1. Optional 6.2 kHz gentle de-esser (dynamic high-frequency taming)
+  // 1. Optional gentle de-esser (dynamic high-frequency taming above the split frequency)
   if (enableDeEsser) {
     let lpPrev = 0;
-    const lpCoeff = 0.62;
+    const lpCoeff = deEsserLowpassCoeff(sampleRate);
     for (let i = 0; i < out.length; i++) {
       const x = out[i];
       const low = lpPrev + lpCoeff * (x - lpPrev);
