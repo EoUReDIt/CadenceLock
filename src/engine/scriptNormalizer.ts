@@ -196,6 +196,20 @@ export function parseManuscriptToChunks(
           if (acc) segments.push(acc);
         }
 
+        // Hard-split any segment that still exceeds the budget (e.g. a long clause with no
+        // commas) so every chunk fits the synthesis duration window and keeps its real pace.
+        for (let k = 0; k < segments.length; k++) {
+          const segWords = segments[k].split(/\s+/);
+          if (segWords.length > maxWordsPerChunk) {
+            const windows: string[] = [];
+            for (let w = 0; w < segWords.length; w += maxWordsPerChunk) {
+              windows.push(segWords.slice(w, w + maxWordsPerChunk).join(' '));
+            }
+            segments.splice(k, 1, ...windows);
+            k += windows.length - 1;
+          }
+        }
+
         segments.forEach((seg, segIdx) => {
           const isEndOfParagraph =
             sentenceIdx === sentences.length - 1 && segIdx === segments.length - 1;

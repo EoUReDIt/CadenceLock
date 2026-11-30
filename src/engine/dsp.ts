@@ -768,7 +768,9 @@ export function synthesizeZeroDriftChunk(
       measuredLufs: lufs,
       truePeakDbtp,
       cosineSimilarity: Number(cosineSimilarity.toFixed(4)),
-      estimatedWpm: actualWpm,
+      // Report the pace actually rendered: the duration clamp can change it for very short or
+      // very long chunks, and the WPM gate must not pass on the requested pace alone.
+      estimatedWpm: Number(((words / durationSec) * 60).toFixed(1)),
       durationSec: Number(durationSec.toFixed(2)),
       processingMs,
     },

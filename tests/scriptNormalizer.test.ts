@@ -71,3 +71,12 @@ describe('parseManuscriptToChunks', () => {
     assert.equal(chunks[0].chapterTitle, 'Chapter 1');
   });
 });
+
+describe('long segment hard split (IMP-04)', () => {
+  test('a comma-free sentence longer than the budget is split into word windows', () => {
+    const words = Array.from({ length: 70 }, (_, i) => `w${i}`).join(' ') + '.';
+    const chunks = parseManuscriptToChunks(words, 28);
+    assert.deepEqual(chunks.map((c) => c.rawText.split(/\s+/).length), [28, 28, 14]);
+    assert.deepEqual(chunks.map((c) => c.pauseAfterMs), [180, 180, 620]);
+  });
+});
