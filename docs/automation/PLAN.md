@@ -114,6 +114,11 @@ Use bin boundaries `floor(i·len/bins)` so every sample falls in exactly one bin
 - **Fix:** `rebuildAnchorWithCleaning()` re-cleans the anchor's stored source window and keeps its original file offsets. `App.tsx` applies it whenever `config.cleaningMode` changes.
 - **Verification:** A unit test, plus a Playwright run in which the de-reverb readout went from −11.4 dB to −4.2 dB after switching to Light Studio Cleanup.
 
+| DOC-01 | Low | `README.md`: anchor length ("8–15 s") and "crossfades" did not match the engine; structure listing was stale | Fixed |
+
+### Noticed, not fixed: needs a product decision
+- **The Inference Tier setting has no effect.** `config.inferenceTier` and `localDaemonUrl` are read only by the Decisions screen. The README's four-tier fallback ladder (WebGPU → local daemon → WASM → cloud BYOK) has no backend behind it. The stall watchdog is exercised only by the verification harness, and synthesis is a deterministic DSP simulator. Options: (a) mark the ladder in the README as planned, or (b) build a real inference adapter interface with the watchdog wired in. This decision belongs to the owner.
+
 ### Noticed, not fixed: proposal
 - Switching tabs mid-synthesis unmounts the studio. The loop keeps running, but its results are lost. Proposal: move the synthesis queue state up into `App.tsx`, or a store, so it survives navigation. This is a larger refactor, so it is left for review.
 

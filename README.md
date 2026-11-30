@@ -10,7 +10,7 @@ Traditional voice-cloning tools fail at long-form narration (multi-chapter audio
 
 **CadenceLock's end goal** is to turn any short vocal sample—even a noisy phone memo or expressive singing clip—into **broadcast-grade, zero-drift long-form narration** running locally in the browser with:
 
-- **Zero Timbre & Pitch Drift:** Every synthesized chunk conditions strictly on an immutable 8–15 second **Canonical Anchor** and is stabilized back into the speaker's F0 pitch corridor (`<= ±8 Hz`).
+- **Zero Timbre & Pitch Drift:** Every synthesized chunk conditions strictly on an immutable Canonical Anchor (the cleanest window of up to 12 s; shorter clips are used whole, from 4 s) and is stabilized back into the speaker's F0 pitch corridor (`<= ±8 Hz`).
 - **Flat Memory Footprint:** A single pre-allocated `Float32Array` workspace and deterministic `AudioData.close()` lifecycle keep RAM and media surfaces constant from sentence 1 to sentence 1,200.
 - **Hardware-First Streaming Export:** Native WebCodecs `AudioEncoder` + `mp4-muxer` streams directly to **OPFS** (Origin Private File System) with non-blocking backpressure and multi-format output (`.m4b`, `.m4a`, `.mp4`, `.mp3`, `.wav`).
 - **Deterministic Quality Gates:** Automated CLI and in-app verification harnesses assert identity similarity, pitch/pace stability, loudness consistency, zero buffer leaks, and stall fallback recovery before shipping.
@@ -25,7 +25,7 @@ CadenceLock unifies a live client-side audio studio with an interactive architec
    - **Stage 1 — Canonical Voice Anchor:** Upload audio/video (probed via `File.slice()`), record directly from the microphone, or test built-in acoustic stress inputs (*Studio Voice*, *Noisy Memo*, *Singing Clip*). Runs VAD/SNR windowing, 85 Hz rumble cut, envelope-guided de-reverb, YIN F0 estimation, and 16-band timbre centroid extraction.
    - **Stage 2 — Manuscript & CPU Script Normalization:** Parses `# Chapter` headers, splits at natural breath/clause boundaries, expands abbreviations (`Dr.`, `e.g.`), units (`48 kHz`), and years (`2026`), and assigns punctuation pause durations.
    - **Stage 3 — Stateless Chunk Synthesis Queue:** Synthesizes chunks sequentially (strict concurrency = 1) inside the pooled 48 kHz workspace with per-chunk cosine similarity, F0 drift, LUFS/dBTP telemetry, and instant playback.
-   - **Stage 4 — Stitching & Multi-Format Export:** Joins chunks with 20–40 ms equal-power crossfades over a continuous `-60 dBFS` shaped pink comfort noise bed and exports `.m4b`, `.mp4`, `.mp3`, `.m4a`, or `.wav`.
+   - **Stage 4 — Stitching & Multi-Format Export:** Places chunks with their punctuation pauses over a continuous `-60 dBFS` shaped pink comfort-noise bed, each chunk fading in and out over 20–40 ms on equal-power curves (chunks are separated by pauses, so they never overlap) and exports `.m4b`, `.mp4`, `.mp3`, `.m4a`, or `.wav`.
 2. **Decisions & Approvals**
    - Interactive architecture decision cards covering Synthesis Architecture (Architecture A vs B), Inference Tier, Export Container & Queue Cap, Mastering Profile, and Reference Pre-Cleaning. Approving or updating any card immediately reconfigures the live studio and verification gates.
 3. **Action Plan**
@@ -41,7 +41,7 @@ CadenceLock unifies a live client-side audio studio with an interactive architec
 
 ### 1. Byte-Sliced Reference Extraction & Canonical Anchor (`src/engine/dsp.ts`)
 - Reads only the leading 6 MB window via `File.slice()` so large uploaded media files are never decoded whole into RAM.
-- Scans sliding windows with RMS energy + Zero-Crossing Rate **VAD** and SNR scoring to isolate the cleanest **8–12 second** speech segment.
+- Scans sliding windows with RMS energy + Zero-Crossing Rate **VAD** and SNR scoring to isolate the cleanest speech segment of up to **12 seconds** (clips shorter than 4 s are used whole).
 - Runs pre-clone cleaning (85 Hz high-pass rumble filter + envelope-guided spectral noise gate / reverb-tail suppression) so room acoustics do not leak into the speaker embedding.
 - Computes an immutable **16-band Log-Mel Timbre Centroid** (unit-normalized Goertzel band vector) and **YIN F0** median/IQR baseline.
 
@@ -83,6 +83,7 @@ WebCodecs exports enforce non-blocking backpressure using `audioEncoder.encodeQu
 │   │   ├── dsp.ts                # Byte-sliced VAD/SNR anchor, YIN F0, timbre centroid, LUFS & stitching
 │   │   ├── scriptNormalizer.ts   # CPU chapter splitter, abbreviation/number expansion, pause cues
 │   │   ├── audioExporter.ts      # WebCodecs + mp4-muxer OPFS, LAME MP3, and PCM WAV exporters
+│   │   ├── mp4Chapters.ts        # Nero chpl chapter list injected into finalized .m4b moov/udta
 │   │   └── verification.ts       # Deterministic voice-drift and pipeline-fallback harnesses
 │   ├── data/
 │   │   └── blueprintData.ts      # Decision cards, 10-step roadmap, pipeline matrix & critical bug fixes
@@ -92,12 +93,16 @@ WebCodecs exports enforce non-blocking backpressure using `audioEncoder.encodeQu
 │   │   ├── ActionPlanView.tsx
 │   │   ├── VerificationSuiteView.tsx
 │   │   ├── BugTriageView.tsx
-│   │   └── WaveformCanvas.tsx
+│   │   ├── WaveformCanvas.tsx
+│   │   └── waveformLayout.ts     # Fits waveform bars to the canvas width
 │   ├── App.tsx                   # Sidebar workspace shell & synced pipeline state
 │   └── index.css                 # Tailwind v4 & typography tokens
-└── scripts/
-    ├── verify-voice-drift.ts             # CLI gate: 100-chunk identity, F0, WPM & LUFS checks
-    └── verify-audio-pipeline-fallback.ts # CLI gate: 1,000-cycle leak audit & stall fallback check
+├── scripts/
+│   ├── verify-voice-drift.ts             # CLI gate: 100-chunk identity, F0, WPM & LUFS checks
+│   └── verify-audio-pipeline-fallback.ts # CLI gate: 1,000-cycle leak audit & stall fallback check
+├── tests/                                # node:test unit tests (run through tsx, no extra deps)
+├── docs/automation/                      # Bug/improvement plans (PLAN.md) and session handoff
+└── .github/workflows/ci.yml              # CI: typecheck, tests, both quality gates, build
 ```
 
 ---
@@ -120,3 +125,18 @@ npm run verify:voice-drift
 # Asserts: 0 leaked handles, clean watchdog disposal, valid RIFF/WAVE fallback output
 npm run verify:audio-pipeline-fallback
 ```
+
+---
+
+## Development
+
+```bash
+bun install
+npm run dev        # http://localhost:3000
+npm run verify     # typecheck + unit tests + both deterministic quality gates
+npm run build
+```
+
+CI runs the same checks on every push and pull request. Unit tests live in `tests/` and use
+Node's built-in `node:test` through `tsx`; the `.m4b` chapter test also reads the result back
+with `ffprobe` when it is installed.

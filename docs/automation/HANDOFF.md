@@ -38,4 +38,4 @@ The improvement cycle runs the same way: find areas to improve, plan them in `PL
 - Browser smoke test: run `npx vite --port 3123`, then use Playwright to click Normalize → Synthesize Narration → Export and check for console errors. Headless Chromium has no AAC, so the export comes out as `.wav`. That is expected.
 
 ## Next step
-BUG-01 to BUG-15 and IMP-01 to IMP-06 are done. Candidate next item: keep the synthesis queue alive across tab switches (the proposal is in `PLAN.md`, under Bug Cycle 3). `DecisionCardsView`, `ActionPlanView` and `BugTriageView` have been swept, and nothing more was found there. Next to sweep: `src/data/blueprintData.ts` (its claims against the engine) and the README.
+BUG-01 to BUG-15, DOC-01 and IMP-01 to IMP-06 are done. Two items wait on the owner (see `PLAN.md`): keeping the synthesis queue alive across tab switches, and the Inference Tier setting that has no effect. Otherwise, the sweep found nothing more to fix.
