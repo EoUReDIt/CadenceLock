@@ -65,6 +65,45 @@ async function tryWriteToOpfs(fileName: string, blob: Blob): Promise<string | nu
   }
 }
 
+/** Minimal surface of FileSystemWritableFileStream used by the streaming muxer target. */
+export interface PositionalWritable {
+  write(params: { type: 'write'; position: number; data: Uint8Array<ArrayBuffer> }): Promise<void>;
+}
+
+/**
+ * Serializes muxer → OPFS positional writes so they land in order, and records the first
+ * failure instead of dropping it as an unhandled rejection. `drain()` resolves once every
+ * queued write has settled and rethrows the first write error, so a failed disk write
+ * (quota exceeded, handle revoked) surfaces as an export failure instead of a silently
+ * truncated file.
+ */
+export function createSerialPositionalWriter(writable: PositionalWritable) {
+  let chain: Promise<void> = Promise.resolve();
+  let firstError: Error | null = null;
+  return {
+    write(data: Uint8Array, position: number): void {
+      // Copy: mp4-muxer may reuse the backing buffer after onData returns.
+      const copy = new Uint8Array(data.byteLength);
+      copy.set(data);
+      chain = chain.then(async () => {
+        if (firstError) return;
+        try {
+          await writable.write({ type: 'write', position, data: copy });
+        } catch (err) {
+          firstError = err instanceof Error ? err : new Error(String(err));
+        }
+      });
+    },
+    get error(): Error | null {
+      return firstError;
+    },
+    async drain(): Promise<void> {
+      await chain;
+      if (firstError) throw firstError;
+    },
+  };
+}
+
 /**
  * Chunked client-side MPEG-1 Layer III (MP3) encoder using @breezystack/lamejs.
  * Processes 1152-sample MPEG granules sequentially with zero giant intermediate buffers.
@@ -236,15 +275,11 @@ export async function exportAudiobookStream(
   }
 
   const arrayBufferTarget = new ArrayBufferTarget();
+  const opfsWriter = opfsWritable !== null ? createSerialPositionalWriter(opfsWritable) : null;
   const target =
-    opfsWritable !== null
+    opfsWriter !== null
       ? new StreamTarget({
-          onData: (data, position) => {
-            // Queue chunked writes directly into OPFS using concrete ArrayBuffer copy
-            const chunkCopy = new Uint8Array(data.byteLength);
-            chunkCopy.set(data);
-            void opfsWritable?.write({ type: 'write', position, data: chunkCopy });
-          },
+          onData: (data, position) => opfsWriter.write(data, position),
           chunked: true,
         })
       : arrayBufferTarget;
@@ -294,6 +329,7 @@ export async function exportAudiobookStream(
 
     for (let f = 0; f < totalFrames; f++) {
       if (encodeError) throw encodeError;
+      if (opfsWriter?.error) throw opfsWriter.error;
 
       // PenguinCut §4 Backpressure Gate: pause submission above threshold and drain to half
       if (encoder.encodeQueueSize >= threshold) {
@@ -343,6 +379,8 @@ export async function exportAudiobookStream(
     // Single terminal flush once all frames have been submitted
     await encoder.flush();
     muxer.finalize();
+    // Every positional write must hit disk before the file is closed and read back.
+    await opfsWriter?.drain();
   } catch (err) {
     // Clean teardown + automatic fallback to lossless WAV OPFS writer
     try {
@@ -352,7 +390,15 @@ export async function exportAudiobookStream(
     }
     if (opfsWritable) {
       try {
-        await opfsWritable.close();
+        await opfsWriter?.drain().catch(() => undefined);
+        await opfsWritable.abort();
+      } catch {
+        // ignore
+      }
+      // Remove the partially written container so OPFS does not accumulate orphans.
+      try {
+        const root = await navigator.storage.getDirectory();
+        await root.removeEntry(fileName);
       } catch {
         // ignore
       }
@@ -390,7 +436,9 @@ export async function exportAudiobookStream(
   if (usedOpfs && opfsWritable && opfsFileHandle) {
     await opfsWritable.close();
     const opfsFile = await opfsFileHandle.getFile();
-    finalBlob = new Blob([await opfsFile.arrayBuffer()], { type: 'audio/mp4' });
+    // File is a disk-backed Blob: re-slice to set the MIME type without pulling the whole
+    // audiobook into heap memory (the previous arrayBuffer() copy defeated OPFS streaming).
+    finalBlob = opfsFile.slice(0, opfsFile.size, 'audio/mp4');
   } else {
     finalBlob = new Blob([arrayBufferTarget.buffer], { type: 'audio/mp4' });
   }
