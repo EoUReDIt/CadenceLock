@@ -438,22 +438,53 @@ export function buildCanonicalAnchorFromPcm(
   };
 }
 
+/** Leading bytes read from an uploaded file before decoding (PenguinCut §1 byte slicing). */
+export const MAX_PROBE_BYTES = 6 * 1024 * 1024;
+/** Largest file decoded whole when the leading slice alone cannot be decoded. */
+export const MAX_FULL_DECODE_BYTES = 64 * 1024 * 1024;
+
+/**
+ * Decodes an uploaded reference by its leading MAX_PROBE_BYTES slice. MP4/MOV/M4A files
+ * from phones often store the `moov` index at the END of the file, so the leading slice
+ * alone is undecodable; in that case the whole file is decoded instead, up to
+ * MAX_FULL_DECODE_BYTES, beyond which a clear, actionable error is thrown.
+ */
+export async function decodeReferenceFile<T>(
+  file: Blob,
+  decode: (buffer: ArrayBuffer) => Promise<T>
+): Promise<{ decoded: T; probedBytes: number; usedFullFile: boolean }> {
+  if (file.size <= MAX_PROBE_BYTES) {
+    return { decoded: await decode(await file.arrayBuffer()), probedBytes: file.size, usedFullFile: false };
+  }
+  try {
+    const slice = await file.slice(0, MAX_PROBE_BYTES).arrayBuffer();
+    return { decoded: await decode(slice), probedBytes: MAX_PROBE_BYTES, usedFullFile: false };
+  } catch (sliceErr) {
+    if (file.size > MAX_FULL_DECODE_BYTES) {
+      const mb = (file.size / (1024 * 1024)).toFixed(0);
+      throw new Error(
+        `Could not decode the first ${MAX_PROBE_BYTES / (1024 * 1024)} MB of this ${mb} MB file (its audio index is ` +
+          `probably at the end). Trim it to a short clip or convert it to WAV/MP3, then upload again.`,
+        { cause: sliceErr }
+      );
+    }
+    return { decoded: await decode(await file.arrayBuffer()), probedBytes: file.size, usedFullFile: true };
+  }
+}
+
 /**
  * Reads only the leading byte slice (up to 6 MB) of a large uploaded audio/video file
- * via File.slice() before Web Audio decoding — mirroring PenguinCut §1 byte slicing.
+ * via File.slice() before Web Audio decoding — mirroring PenguinCut §1 byte slicing —
+ * and falls back to a whole-file decode for containers indexed at the end.
  */
 export async function extractAnchorFromFile(
   file: File,
   cleaningMode: PipelineConfig['cleaningMode']
-): Promise<CanonicalAnchor> {
-  const maxProbeBytes = 6 * 1024 * 1024; // 6 MB window
-  const slicedBlob = file.size > maxProbeBytes ? file.slice(0, maxProbeBytes) : file;
-  const arrayBuffer = await slicedBlob.arrayBuffer();
-
+): Promise<CanonicalAnchor & { probedBytes: number }> {
   const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
   const ctx = new AudioCtx({ sampleRate: TARGET_SAMPLE_RATE });
   try {
-    const decoded = await ctx.decodeAudioData(arrayBuffer.slice(0));
+    const { decoded, probedBytes } = await decodeReferenceFile(file, (buf) => ctx.decodeAudioData(buf));
     // Downmix to mono Float32Array
     const len = decoded.length;
     const mono = new Float32Array(len);
@@ -464,7 +495,8 @@ export async function extractAnchorFromFile(
         mono[i] += ch[i] / channels;
       }
     }
-    return buildCanonicalAnchorFromPcm(mono, decoded.sampleRate, file.name, 'uploaded', cleaningMode);
+    const anchor = buildCanonicalAnchorFromPcm(mono, decoded.sampleRate, file.name, 'uploaded', cleaningMode);
+    return { ...anchor, probedBytes };
   } finally {
     await ctx.close();
   }

@@ -206,7 +206,7 @@ export function NarrationStudioView({
       const built = await extractAnchorFromFile(file, config.cleaningMode);
       onAnchorChange(built);
       setStatusMessage(
-        `Byte-sliced ${file.name} (${(Math.min(file.size, 6 * 1024 * 1024) / (1024 * 1024)).toFixed(2)} MB probe) → ${built.anchorDurationSec}s Canonical Anchor.`
+        `${built.probedBytes < file.size ? 'Byte-sliced' : 'Decoded'} ${file.name} (${(built.probedBytes / (1024 * 1024)).toFixed(2)} MB ${built.probedBytes < file.size ? 'probe' : 'read'}) → ${built.anchorDurationSec}s Canonical Anchor.`
       );
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Unable to decode uploaded audio file.';
