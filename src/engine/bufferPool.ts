@@ -5,6 +5,14 @@ import type { BufferPoolStats } from './types';
  * Single pre-allocated chunk workspace (default 30s @ 48 kHz = 1,440,000 float32 samples)
  * reused across all narration chunks instead of allocating per-sentence buffers.
  */
+function isPromiseLike(value: unknown): value is PromiseLike<unknown> {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    typeof (value as { then?: unknown }).then === 'function'
+  );
+}
+
 export class SharedChunkBufferPool {
   private readonly workspace: Float32Array;
   private activeBorrows = 0;
@@ -19,7 +27,9 @@ export class SharedChunkBufferPool {
 
   /**
    * Executes a synchronous or asynchronous DSP task against the reused Float32Array view.
-   * Guarantees zero retained workspace references via try/finally.
+   * The borrow stays active until the task returns or, for an async task, until its promise
+   * settles, so the shared workspace is never handed out twice at once. An overlapping
+   * borrow throws instead of silently overwriting samples another task is still using.
    */
   public withWorkspace<T>(sampleCount: number, fn: (buffer: Float32Array) => T): T {
     if (sampleCount > this.workspace.length) {
@@ -27,14 +37,32 @@ export class SharedChunkBufferPool {
         `Requested ${sampleCount} samples exceeds pooled capacity (${this.workspace.length}). Split text chunk before synthesis.`
       );
     }
+    if (this.activeBorrows > 0) {
+      throw new Error(
+        'Shared chunk workspace is already borrowed. Pooled synthesis must run with concurrency = 1.'
+      );
+    }
     this.activeBorrows += 1;
     this.totalBorrows += 1;
+    let released = false;
+    const release = () => {
+      if (!released) {
+        released = true;
+        this.activeBorrows -= 1;
+      }
+    };
     const view = this.workspace.subarray(0, sampleCount);
     view.fill(0);
     try {
-      return fn(view);
-    } finally {
-      this.activeBorrows -= 1;
+      const result = fn(view);
+      if (isPromiseLike(result)) {
+        return Promise.resolve(result).finally(release) as T;
+      }
+      release();
+      return result;
+    } catch (err) {
+      release();
+      throw err;
     }
   }
 
@@ -104,11 +132,15 @@ export async function withStallWatchdog<T>(
   let timer: ReturnType<typeof setTimeout> | null = null;
   const timeoutPromise = new Promise<never>((_, reject) => {
     timer = setTimeout(() => {
+      const stallError = new StallTimeoutError(timeoutMs, stage);
       try {
         onDispose();
-      } finally {
-        reject(new StallTimeoutError(timeoutMs, stage));
+      } catch (disposeErr) {
+        // A failing dispose must not escape the timer as an uncaught exception; keep the
+        // stall as the primary error so callers still step down the fallback ladder.
+        (stallError as Error & { cause?: unknown }).cause = disposeErr;
       }
+      reject(stallError);
     }, timeoutMs);
   });
 
