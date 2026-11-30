@@ -90,8 +90,34 @@ export function NarrationStudioView({
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const recordedChunksRef = useRef<Blob[]>([]);
 
+  const playbackUrlRef = useRef<string | null>(null);
+  const micStreamRef = useRef<MediaStream | null>(null);
+
   useEffect(() => {
     void probeBrowserAudioCapabilities().then(setCaps);
+  }, []);
+
+  // Each export holds a Blob URL to the full audiobook; release it when replaced or unmounted.
+  useEffect(() => {
+    const url = exportResult?.downloadUrl;
+    return () => {
+      if (url) URL.revokeObjectURL(url);
+    };
+  }, [exportResult]);
+
+  // Release playback blob URLs and any live microphone capture when leaving the studio.
+  useEffect(() => {
+    return () => {
+      audioPlayerRef.current?.pause();
+      if (playbackUrlRef.current) URL.revokeObjectURL(playbackUrlRef.current);
+      playbackUrlRef.current = null;
+      if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+        mediaRecorderRef.current.onstop = null;
+        mediaRecorderRef.current.stop();
+      }
+      micStreamRef.current?.getTracks().forEach((t) => t.stop());
+      micStreamRef.current = null;
+    };
   }, []);
 
   // Initialize default clean studio canonical anchor on first mount if empty
@@ -109,11 +135,19 @@ export function NarrationStudioView({
     }
   }, [anchor, config.cleaningMode, onAnchorChange]);
 
+  const releasePlaybackUrl = () => {
+    if (playbackUrlRef.current) {
+      URL.revokeObjectURL(playbackUrlRef.current);
+      playbackUrlRef.current = null;
+    }
+  };
+
   const stopPlayback = () => {
     if (audioPlayerRef.current) {
       audioPlayerRef.current.pause();
       audioPlayerRef.current.currentTime = 0;
     }
+    releasePlaybackUrl();
     setPlayingId(null);
   };
 
@@ -125,17 +159,18 @@ export function NarrationStudioView({
     stopPlayback();
     const blob = encodePcmToWavBlob(pcm, sampleRate);
     const url = URL.createObjectURL(blob);
+    playbackUrlRef.current = url;
     const audio = new Audio(url);
     audioPlayerRef.current = audio;
     setPlayingId(id);
-    audio.onended = () => {
+    const finish = () => {
+      // Ignore late events from a player that has since been replaced.
+      if (audioPlayerRef.current !== audio) return;
       setPlayingId(null);
-      URL.revokeObjectURL(url);
+      releasePlaybackUrl();
     };
-    audio.onerror = () => {
-      setPlayingId(null);
-      URL.revokeObjectURL(url);
-    };
+    audio.onended = finish;
+    audio.onerror = finish;
     void audio.play();
   };
 
@@ -200,6 +235,7 @@ export function NarrationStudioView({
 
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      micStreamRef.current = stream;
       recordedChunksRef.current = [];
       const recorder = new MediaRecorder(stream);
       mediaRecorderRef.current = recorder;
@@ -210,6 +246,7 @@ export function NarrationStudioView({
 
       recorder.onstop = async () => {
         stream.getTracks().forEach((t) => t.stop());
+        micStreamRef.current = null;
         setIsExtracting(true);
         try {
           const blob = new Blob(recordedChunksRef.current, { type: recorder.mimeType || 'audio/webm' });
