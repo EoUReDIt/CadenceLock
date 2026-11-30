@@ -1,0 +1,67 @@
+# Automation Cycle — Bug & Improvement Plan
+
+Branch: `claude/gallant-franklin-88tioh` · Started 2026-11-30
+
+Baseline before this cycle: `tsc` clean, both `verify:*` gates green, build OK, **no unit
+tests, no CI**. Every bug below was found in code review and confirmed with a failing
+test (or a probe run) first. Then it was fixed and the test turned green.
+
+## Bug Cycle
+
+| ID | Severity | Area | Status | Commit |
+|----|----------|------|--------|--------|
+| BUG-01 | High | `scriptNormalizer.ts`: sentence split on abbreviations | Fixed | `fix(normalizer)` |
+| BUG-02 | High | `scriptNormalizer.ts`: number expansion | Fixed | `fix(normalizer)` |
+| BUG-03 | High | `dsp.ts`: stitcher truncates final fade-out | Fixed | `fix(dsp)` |
+| BUG-04 | Medium | `audioExporter.ts`: OPFS writes unawaited, errors lost, full-file heap copy | Fixed | `fix(export)` |
+| BUG-05 | Medium | `NarrationStudioView.tsx`: Blob URL and mic stream leaks | Fixed | `fix(studio)` |
+| BUG-06 | Low | `bufferPool.ts`: async borrow released early | Fixed | `fix(pool)` |
+| BUG-07 | Low | `bufferPool.ts`: watchdog dispose error escapes as uncaught | Fixed | `fix(pool)` |
+
+### BUG-01: Orphan chunks from abbreviation splits
+- **Symptom:** The sample manuscript produced a chunk that was only `"Doctor"`, with a 350 ms pause after it. `e.g.` also cut a sentence in two.
+- **Root cause:** The split on `(?<=[.!?])\s+` ran on raw text, before abbreviations were expanded.
+- **Plan:** Add `splitSentences()`. It splits as before, then re-joins any fragment that ends in a title (`Dr|Mr|Mrs|Ms|Prof|St|Jr|Sr`), `vs.`, `e.g.`, `i.e.` or a single-letter capital initial.
+- **Tests:** `tests/scriptNormalizer.test.ts`, under `splitSentences` and `parseManuscriptToChunks`.
+- **Known trade-off:** If `Main St.` ends a sentence, that sentence is merged with the next one. The only effect is a shorter pause.
+
+### BUG-02: Wrong number pronunciation
+- **Symptom:** `2000` was read "twenty hundred", `2005` "twenty oh five", `3.5` "three.five", and `1,200` "one,two hundred".
+- **Plan:** Strip commas from grouped thousands. Read decimals as "X point d d", but skip dotted versions such as `1.2.3`. Read 2000–2009 as "two thousand …". Only 4-digit tokens from 1900 to 2099 are read as years. Integers now go up to 999,999,999.
+- **Tests:** `tests/scriptNormalizer.test.ts`, under `normalizeNarrationText numbers`.
+
+### BUG-03: Abrupt ending on every export
+- **Root cause:** `totalSamples` subtracted one crossfade length for the last chunk, but chunks are never overlapped. So the final 20–40 ms, which is exactly the fade-out, was dropped by the `cursor + i < out.length` guard. The last chapter's `endSec` also pointed past the end of the file.
+- **Plan:** Compute the length exactly as the cursor advances.
+- **Tests:** `tests/stitch.test.ts`
+
+### BUG-04: OPFS export integrity
+- **Root cause:** `void opfsWritable.write(...)` was called inside `StreamTarget.onData`, so write failures became unhandled rejections and the export still reported success. The finished file was read back with `arrayBuffer()`, which loaded the whole audiobook into heap. A failed encode left a partial file behind in OPFS.
+- **Plan:** Add `createSerialPositionalWriter()`, which writes in order, records the first error, and has a `drain()` that rethrows it. The export awaits `drain()` before close, so a failure goes to the existing WAV fallback. The fallback now calls `abort()` and `removeEntry()` on the partial file. The final Blob is `File.slice(…, 'audio/mp4')`, which stays on disk.
+- **Tests:** `tests/audioExporter.test.ts` checks ordering, one write in flight at a time, copy-on-enqueue and error surfacing.
+- **Not covered:** The full WebCodecs and mp4-muxer path needs a real browser with AAC. Headless Chromium has no AAC, so it takes the WAV fallback, which the smoke run confirmed.
+
+### BUG-05: Blob URL and mic leaks in the studio
+- **Plan:** An effect revokes `exportResult.downloadUrl` when the result is replaced or the view unmounts. The playback URL is tracked in a ref and revoked on stop or switch. Late `onended` events from replaced players are ignored. On unmount the view stops the recorder and the mic tracks.
+- **Verification:** `tsc`, plus a Playwright smoke run (normalize → synthesize → export, with no console errors).
+
+### BUG-06 and BUG-07: Buffer pool and watchdog
+- **Plan:** A borrow stays active until the async task's promise settles. An overlapping borrow throws, which enforces concurrency = 1. If `onDispose` throws, the error is attached as `cause` on the `StallTimeoutError`.
+- **Tests:** `tests/bufferPool.test.ts`
+
+## Improvement Cycle
+
+| ID | Area | Status |
+|----|------|--------|
+| IMP-01 | CI pipeline (`.github/workflows/ci.yml`): typecheck, tests, both quality gates, build | Done |
+| IMP-02 | Package identity: `react-example@0.0.0` → `cadencelock@0.1.0` (SemVer); one-shot `npm run verify` | Done |
+| IMP-03 | `.m4b` chapter markers: the README promises them, but `mp4-muxer` writes no chapter atoms. Either add a `chpl`/QuickTime chapter track after finalize, or correct the README. | Open |
+| IMP-04 | Long clauses: chunks over `maxWordsPerChunk` without commas are not hard-split, and synthesis clamps duration to 18 s. As a result `estimatedWpm` overstates the real pace. Hard-split on word count, and derive WPM from the real duration. | Done |
+| IMP-05 | Bundle is 528 kB: lazy-load the non-studio workspaces with `React.lazy`. | Open |
+| IMP-06 | `masterChunkChain` de-esser uses a fixed `lpCoeff` (0.62), which is only valid at 48 kHz. Derive it from `sampleRate`. | Open |
+
+### Implementation plan for open items
+1. ~~**IMP-04**~~ Done: word-window hard split in `parseManuscriptToChunks`; `estimatedWpm` is now computed from the rendered duration. Tests are in `tests/scriptNormalizer.test.ts` and `tests/synthesis.test.ts`.
+2. **IMP-06:** `lpCoeff = 1 - Math.exp(-2π·fc/sampleRate)` with `fc ≈ 6200`. Add a test that the 48 kHz output is unchanged within tolerance.
+3. **IMP-05:** `React.lazy` + `Suspense` for `DecisionCardsView`, `ActionPlanView`, `VerificationSuiteView` and `BugTriageView` in `App.tsx`. Check that the build warning is gone.
+4. **IMP-03:** Spike `mp4-muxer` chapter support first. If there is none, post-process the finalized buffer to add a Nero `chpl` atom in `udta`, or correct the README.
