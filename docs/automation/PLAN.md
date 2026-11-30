@@ -6,6 +6,8 @@ Baseline before this cycle: `tsc` clean, both `verify:*` gates green, build OK, 
 tests, no CI**. Every bug below was found in code review and confirmed with a failing
 test (or a probe run) first. Then it was fixed and the test turned green.
 
+> **CI gate:** after every push, wait for CI and confirm it is green before starting the next item. Check 1 is 25 minutes after the push, and check 2 is no later than 1 hour after it. The full rules are in `HANDOFF.md`, under *Automation cycle*.
+
 ## Bug Cycle
 
 | ID | Severity | Area | Status | Commit |
