@@ -1,7 +1,7 @@
 {
-  "name": "react-example",
+  "name": "cadencelock",
   "private": true,
-  "version": "0.0.0",
+  "version": "0.1.0",
   "type": "module",
   "scripts": {
     "dev": "vite --port=3000 --host=0.0.0.0",
@@ -9,8 +9,10 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
+    "test": "tsx --test tests/*.test.ts",
     "verify:voice-drift": "tsx scripts/verify-voice-drift.ts",
-    "verify:audio-pipeline-fallback": "tsx scripts/verify-audio-pipeline-fallback.ts"
+    "verify:audio-pipeline-fallback": "tsx scripts/verify-audio-pipeline-fallback.ts",
+    "verify": "npm run lint && npm test && npm run verify:voice-drift && npm run verify:audio-pipeline-fallback"
   },
   "dependencies": {
     "@breezystack/lamejs": "^1.2.7",

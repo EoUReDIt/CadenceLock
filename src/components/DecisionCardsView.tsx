@@ -89,7 +89,8 @@ export function DecisionCardsView({
               ? 'Browser WebGPU'
               : config.inferenceTier === 'local_daemon'
                 ? 'Local Daemon'
-                : 'WASM SIMD'}
+                : 'WASM SIMD'}{' '}
+            <span className="font-normal text-slate-500">(planned)</span>
           </p>
         </div>
         <div>

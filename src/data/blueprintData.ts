@@ -190,7 +190,7 @@ export const DECISION_CARDS: DecisionCardDefinition[] = [
     stepRef: 'Decision 02 · Section 6 Fallback Hierarchy',
     title: 'Primary Inference Execution Tier',
     rationale:
-      'Select the default compute target. If a WebGPU driver stalls past 6,000 ms or VRAM is constrained, CadenceLock disposes the session and steps down automatically.',
+      'Planned: select the default compute target for neural inference. Once inference backends are wired in, a WebGPU driver stalling past 6,000 ms or running short of VRAM will be disposed and the session stepped down automatically. Today synthesis runs the built-in DSP voice simulator, so this choice is recorded but not yet acted on.',
     options: [
       {
         value: 'webgpu_browser',

@@ -1,8 +1,8 @@
-import { ArrayBufferTarget, Muxer, StreamTarget } from 'mp4-muxer';
-import { Mp3Encoder } from '@breezystack/lamejs';
+// Encoder libraries are loaded on demand so they stay out of the initial bundle.
 import type { ExportChapterMarker, ExportResult, PipelineConfig } from './types';
 import { SharedChunkBufferPool } from './bufferPool';
 import { encodePcmToWavBlob, TARGET_SAMPLE_RATE } from './dsp';
+import { addChaptersToMp4Buffer, buildChapteredMoov } from './mp4Chapters';
 
 export interface EncoderCapabilityProbe {
   webCodecsAvailable: boolean;
@@ -65,6 +65,45 @@ async function tryWriteToOpfs(fileName: string, blob: Blob): Promise<string | nu
   }
 }
 
+/** Minimal surface of FileSystemWritableFileStream used by the streaming muxer target. */
+export interface PositionalWritable {
+  write(params: { type: 'write'; position: number; data: Uint8Array<ArrayBuffer> }): Promise<void>;
+}
+
+/**
+ * Serializes muxer → OPFS positional writes so they land in order, and records the first
+ * failure instead of dropping it as an unhandled rejection. `drain()` resolves once every
+ * queued write has settled and rethrows the first write error, so a failed disk write
+ * (quota exceeded, handle revoked) surfaces as an export failure instead of a silently
+ * truncated file.
+ */
+export function createSerialPositionalWriter(writable: PositionalWritable) {
+  let chain: Promise<void> = Promise.resolve();
+  let firstError: Error | null = null;
+  return {
+    write(data: Uint8Array, position: number): void {
+      // Copy: mp4-muxer may reuse the backing buffer after onData returns.
+      const copy = new Uint8Array(data.byteLength);
+      copy.set(data);
+      chain = chain.then(async () => {
+        if (firstError) return;
+        try {
+          await writable.write({ type: 'write', position, data: copy });
+        } catch (err) {
+          firstError = err instanceof Error ? err : new Error(String(err));
+        }
+      });
+    },
+    get error(): Error | null {
+      return firstError;
+    },
+    async drain(): Promise<void> {
+      await chain;
+      if (firstError) throw firstError;
+    },
+  };
+}
+
 /**
  * Chunked client-side MPEG-1 Layer III (MP3) encoder using @breezystack/lamejs.
  * Processes 1152-sample MPEG granules sequentially with zero giant intermediate buffers.
@@ -75,6 +114,7 @@ async function encodePcmToMp3Blob(
   bitrateKbps: number,
   onProgress?: (pct: number) => void
 ): Promise<Blob> {
+  const { Mp3Encoder } = await import('@breezystack/lamejs');
   const mp3Encoder = new Mp3Encoder(1, sampleRate, bitrateKbps);
   const blockSize = 1152;
   const int16Block = new Int16Array(blockSize);
@@ -208,6 +248,7 @@ export async function exportAudiobookStream(
         ? 'mp4'
         : 'm4a';
   const fileName = `cadencelock_narration_${Date.now()}.${format}`;
+  const wantsChapters = format === 'm4b' && chapters.length > 0;
   const threshold = config.backpressureThreshold;
   const lowWaterMark = Math.max(4, Math.floor(threshold / 2));
 
@@ -235,16 +276,13 @@ export async function exportAudiobookStream(
     usedOpfs = false;
   }
 
+  const { ArrayBufferTarget, Muxer, StreamTarget } = await import('mp4-muxer');
   const arrayBufferTarget = new ArrayBufferTarget();
+  const opfsWriter = opfsWritable !== null ? createSerialPositionalWriter(opfsWritable) : null;
   const target =
-    opfsWritable !== null
+    opfsWriter !== null
       ? new StreamTarget({
-          onData: (data, position) => {
-            // Queue chunked writes directly into OPFS using concrete ArrayBuffer copy
-            const chunkCopy = new Uint8Array(data.byteLength);
-            chunkCopy.set(data);
-            void opfsWritable?.write({ type: 'write', position, data: chunkCopy });
-          },
+          onData: (data, position) => opfsWriter.write(data, position),
           chunked: true,
         })
       : arrayBufferTarget;
@@ -256,7 +294,8 @@ export async function exportAudiobookStream(
       numberOfChannels: 1,
       sampleRate,
     },
-    fastStart: usedOpfs ? false : 'in-memory',
+    // Chaptered .m4b needs moov last so the chapter list can be added without moving samples.
+    fastStart: usedOpfs || wantsChapters ? false : 'in-memory',
   });
 
   let encodeError: Error | null = null;
@@ -294,6 +333,7 @@ export async function exportAudiobookStream(
 
     for (let f = 0; f < totalFrames; f++) {
       if (encodeError) throw encodeError;
+      if (opfsWriter?.error) throw opfsWriter.error;
 
       // PenguinCut §4 Backpressure Gate: pause submission above threshold and drain to half
       if (encoder.encodeQueueSize >= threshold) {
@@ -343,6 +383,8 @@ export async function exportAudiobookStream(
     // Single terminal flush once all frames have been submitted
     await encoder.flush();
     muxer.finalize();
+    // Every positional write must hit disk before the file is closed and read back.
+    await opfsWriter?.drain();
   } catch (err) {
     // Clean teardown + automatic fallback to lossless WAV OPFS writer
     try {
@@ -352,7 +394,15 @@ export async function exportAudiobookStream(
     }
     if (opfsWritable) {
       try {
-        await opfsWritable.close();
+        await opfsWriter?.drain().catch(() => undefined);
+        await opfsWritable.abort();
+      } catch {
+        // ignore
+      }
+      // Remove the partially written container so OPFS does not accumulate orphans.
+      try {
+        const root = await navigator.storage.getDirectory();
+        await root.removeEntry(fileName);
       } catch {
         // ignore
       }
@@ -387,12 +437,47 @@ export async function exportAudiobookStream(
   }
 
   let finalBlob: Blob;
+  let chaptersEmbedded = false;
+  let chapterWarning: string | undefined;
   if (usedOpfs && opfsWritable && opfsFileHandle) {
     await opfsWritable.close();
+    if (wantsChapters) {
+      try {
+        const written = await opfsFileHandle.getFile();
+        const { offset, moov } = await buildChapteredMoov(
+          async (o, l) => new Uint8Array(await written.slice(o, o + l).arrayBuffer()),
+          written.size,
+          chapters
+        );
+        // Rewrite only the trailing moov in place; mdat and sample offsets are untouched.
+        const patch = await opfsFileHandle.createWritable({ keepExistingData: true });
+        try {
+          await patch.write({ type: 'write', position: offset, data: new Uint8Array(moov) });
+          await patch.close();
+          chaptersEmbedded = true;
+        } catch (err) {
+          await patch.abort().catch(() => undefined);
+          throw err;
+        }
+      } catch (err) {
+        chapterWarning = `Chapter markers not embedded: ${err instanceof Error ? err.message : String(err)}`;
+      }
+    }
     const opfsFile = await opfsFileHandle.getFile();
-    finalBlob = new Blob([await opfsFile.arrayBuffer()], { type: 'audio/mp4' });
+    // File is a disk-backed Blob: re-slice to set the MIME type without pulling the whole
+    // audiobook into heap memory (the previous arrayBuffer() copy defeated OPFS streaming).
+    finalBlob = opfsFile.slice(0, opfsFile.size, 'audio/mp4');
   } else {
-    finalBlob = new Blob([arrayBufferTarget.buffer], { type: 'audio/mp4' });
+    let bytes: ArrayBuffer | Uint8Array<ArrayBuffer> = arrayBufferTarget.buffer;
+    if (wantsChapters) {
+      try {
+        bytes = (await addChaptersToMp4Buffer(arrayBufferTarget.buffer, chapters)) as Uint8Array<ArrayBuffer>;
+        chaptersEmbedded = true;
+      } catch (err) {
+        chapterWarning = `Chapter markers not embedded: ${err instanceof Error ? err.message : String(err)}`;
+      }
+    }
+    finalBlob = new Blob([bytes], { type: 'audio/mp4' });
   }
 
   onProgress?.(100, 0);
@@ -411,6 +496,8 @@ export async function exportAudiobookStream(
     backpressurePauses,
     fallbackTriggered: false,
     chapters,
+    chaptersEmbedded,
+    chapterWarning,
     downloadUrl: URL.createObjectURL(finalBlob),
     blob: finalBlob,
     exportedAt: new Date().toLocaleTimeString(),

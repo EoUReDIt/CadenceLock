@@ -1,4 +1,4 @@
-import { useCallback, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertOctagon,
   AudioWaveform,
@@ -9,6 +9,7 @@ import {
   X,
 } from 'lucide-react';
 import { DEFAULT_PIPELINE_CONFIG } from './data/blueprintData';
+import { rebuildAnchorWithCleaning } from './engine/dsp';
 import type {
   CanonicalAnchor,
   DecisionCardId,
@@ -23,10 +24,21 @@ import type {
   VoiceDriftVerificationReport,
 } from './engine/types';
 import { NarrationStudioView } from './components/NarrationStudioView';
-import { DecisionCardsView } from './components/DecisionCardsView';
-import { ActionPlanView } from './components/ActionPlanView';
-import { VerificationSuiteView } from './components/VerificationSuiteView';
-import { BugTriageView } from './components/BugTriageView';
+import { useSynthesisSession } from './components/useSynthesisSession';
+
+// Secondary workspaces are code-split so the studio (the landing view) loads first.
+const DecisionCardsView = lazy(() =>
+  import('./components/DecisionCardsView').then((m) => ({ default: m.DecisionCardsView }))
+);
+const ActionPlanView = lazy(() =>
+  import('./components/ActionPlanView').then((m) => ({ default: m.ActionPlanView }))
+);
+const VerificationSuiteView = lazy(() =>
+  import('./components/VerificationSuiteView').then((m) => ({ default: m.VerificationSuiteView }))
+);
+const BugTriageView = lazy(() =>
+  import('./components/BugTriageView').then((m) => ({ default: m.BugTriageView }))
+);
 
 type WorkspaceTab = 'studio' | 'decisions' | 'plan' | 'verification' | 'bugs';
 
@@ -57,6 +69,15 @@ export default function App() {
   const [driftReport, setDriftReport] = useState<VoiceDriftVerificationReport | null>(null);
   const [fallbackReport, setFallbackReport] = useState<FallbackVerificationReport | null>(null);
   const [runtimeEvents, setRuntimeEvents] = useState<RuntimeDiagnosticEvent[]>([]);
+
+  // Re-clean the live anchor when the Reference Pre-Cleaning decision changes, so the studio
+  // and verification gates use the approved mode instead of the one it was extracted with.
+  const appliedCleaningMode = useRef(config.cleaningMode);
+  useEffect(() => {
+    if (appliedCleaningMode.current === config.cleaningMode) return;
+    appliedCleaningMode.current = config.cleaningMode;
+    setAnchor((prev) => (prev ? rebuildAnchorWithCleaning(prev, config.cleaningMode) : prev));
+  }, [config.cleaningMode]);
 
   const handleSelectOption = useCallback((cardId: DecisionCardId, value: string) => {
     setConfig((prev) => {
@@ -122,6 +143,9 @@ export default function App() {
   const handleDiagnosticEvent = useCallback((event: RuntimeDiagnosticEvent) => {
     setRuntimeEvents((prev) => [event, ...prev].slice(0, 25));
   }, []);
+
+  // Owned here (not in the studio) so a synthesis run and its results survive tab switches.
+  const synthesisSession = useSynthesisSession(config, anchor, handleDiagnosticEvent);
 
   const activeNav = NAV_ITEMS.find((item) => item.id === activeTab) ?? NAV_ITEMS[0];
   const approvedCount = Object.values(approvals).filter((a) => a.approved).length;
@@ -290,6 +314,9 @@ export default function App() {
 
         {/* Active Workspace Viewport */}
         <main className="flex-1 w-full max-w-[1280px] mx-auto px-5 py-7 lg:px-8 lg:py-8">
+          <Suspense
+            fallback={<p className="text-sm text-slate-500 py-10 text-center">Loading workspace…</p>}
+          >
           {activeTab === 'studio' && (
             <NarrationStudioView
               config={config}
@@ -298,6 +325,7 @@ export default function App() {
               onSelectExportProfile={(profile) => handleSelectOption('encoding_target', profile)}
               onDiagnosticEvent={handleDiagnosticEvent}
               onOpenDecisions={() => setActiveTab('decisions')}
+              session={synthesisSession}
             />
           )}
 
@@ -334,6 +362,7 @@ export default function App() {
               onClearEvents={() => setRuntimeEvents([])}
             />
           )}
+          </Suspense>
         </main>
       </div>
     </div>

@@ -12,28 +12,19 @@ import {
   Volume2,
 } from 'lucide-react';
 import type {
-  BufferPoolStats,
   CanonicalAnchor,
   ExportProfile,
-  ExportResult,
-  NormalizedScriptChunk,
   PipelineConfig,
   RuntimeDiagnosticEvent,
 } from '../engine/types';
 import {
   buildCanonicalAnchorFromPcm,
-  computeWaveformPeaks,
   encodePcmToWavBlob,
   extractAnchorFromFile,
   generateDemoReferenceVoice,
   stitchChunksWithCrossfadeAndRoomTone,
-  synthesizeZeroDriftChunk,
   TARGET_SAMPLE_RATE,
 } from '../engine/dsp';
-import {
-  DEFAULT_SAMPLE_MANUSCRIPT,
-  parseManuscriptToChunks,
-} from '../engine/scriptNormalizer';
 import { sharedAudioPool } from '../engine/bufferPool';
 import {
   exportAudiobookStream,
@@ -41,6 +32,7 @@ import {
   type EncoderCapabilityProbe,
 } from '../engine/audioExporter';
 import { WaveformCanvas } from './WaveformCanvas';
+import type { SynthesisSession } from './useSynthesisSession';
 
 interface NarrationStudioViewProps {
   config: PipelineConfig;
@@ -49,6 +41,8 @@ interface NarrationStudioViewProps {
   onSelectExportProfile: (profile: ExportProfile) => void;
   onDiagnosticEvent: (event: RuntimeDiagnosticEvent) => void;
   onOpenDecisions: () => void;
+  /** Session state owned by App so synthesis survives switching tabs. */
+  session: SynthesisSession;
 }
 
 const EXPORT_FORMAT_OPTIONS: { profile: ExportProfile; label: string; buttonLabel: string }[] = [
@@ -66,32 +60,55 @@ export function NarrationStudioView({
   onSelectExportProfile,
   onDiagnosticEvent,
   onOpenDecisions,
+  session,
 }: NarrationStudioViewProps) {
-  const [manuscript, setManuscript] = useState(DEFAULT_SAMPLE_MANUSCRIPT);
-  const [chunks, setChunks] = useState<NormalizedScriptChunk[]>(() =>
-    parseManuscriptToChunks(DEFAULT_SAMPLE_MANUSCRIPT)
-  );
+  const {
+    manuscript,
+    setManuscript,
+    chunks,
+    isSynthesizing,
+    synthProgress,
+    masteredWaveform,
+    exportResult,
+    setExportResult,
+    poolStats,
+    setPoolStats,
+    statusMessage,
+    setStatusMessage,
+  } = session;
   const [isExtracting, setIsExtracting] = useState(false);
   const [isRecording, setIsRecording] = useState(false);
-  const [isSynthesizing, setIsSynthesizing] = useState(false);
-  const [synthProgress, setSynthProgress] = useState(0);
   const [isExporting, setIsExporting] = useState(false);
   const [exportProgress, setExportProgress] = useState(0);
   const [liveQueueDepth, setLiveQueueDepth] = useState(0);
-  const [exportResult, setExportResult] = useState<ExportResult | null>(null);
-  const [masteredWaveform, setMasteredWaveform] = useState<number[]>([]);
   const [playingId, setPlayingId] = useState<string | null>(null);
-  const [poolStats, setPoolStats] = useState<BufferPoolStats>(() => sharedAudioPool.getStats());
   const [caps, setCaps] = useState<EncoderCapabilityProbe | null>(null);
-  const [statusMessage, setStatusMessage] = useState<string | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const audioPlayerRef = useRef<HTMLAudioElement | null>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const recordedChunksRef = useRef<Blob[]>([]);
 
+  const playbackUrlRef = useRef<string | null>(null);
+  const micStreamRef = useRef<MediaStream | null>(null);
+
   useEffect(() => {
     void probeBrowserAudioCapabilities().then(setCaps);
+  }, []);
+
+  // Release playback blob URLs and any live microphone capture when leaving the studio.
+  useEffect(() => {
+    return () => {
+      audioPlayerRef.current?.pause();
+      if (playbackUrlRef.current) URL.revokeObjectURL(playbackUrlRef.current);
+      playbackUrlRef.current = null;
+      if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+        mediaRecorderRef.current.onstop = null;
+        mediaRecorderRef.current.stop();
+      }
+      micStreamRef.current?.getTracks().forEach((t) => t.stop());
+      micStreamRef.current = null;
+    };
   }, []);
 
   // Initialize default clean studio canonical anchor on first mount if empty
@@ -109,11 +126,19 @@ export function NarrationStudioView({
     }
   }, [anchor, config.cleaningMode, onAnchorChange]);
 
+  const releasePlaybackUrl = () => {
+    if (playbackUrlRef.current) {
+      URL.revokeObjectURL(playbackUrlRef.current);
+      playbackUrlRef.current = null;
+    }
+  };
+
   const stopPlayback = () => {
     if (audioPlayerRef.current) {
       audioPlayerRef.current.pause();
       audioPlayerRef.current.currentTime = 0;
     }
+    releasePlaybackUrl();
     setPlayingId(null);
   };
 
@@ -125,17 +150,18 @@ export function NarrationStudioView({
     stopPlayback();
     const blob = encodePcmToWavBlob(pcm, sampleRate);
     const url = URL.createObjectURL(blob);
+    playbackUrlRef.current = url;
     const audio = new Audio(url);
     audioPlayerRef.current = audio;
     setPlayingId(id);
-    audio.onended = () => {
+    const finish = () => {
+      // Ignore late events from a player that has since been replaced.
+      if (audioPlayerRef.current !== audio) return;
       setPlayingId(null);
-      URL.revokeObjectURL(url);
+      releasePlaybackUrl();
     };
-    audio.onerror = () => {
-      setPlayingId(null);
-      URL.revokeObjectURL(url);
-    };
+    audio.onended = finish;
+    audio.onerror = finish;
     void audio.play();
   };
 
@@ -171,7 +197,7 @@ export function NarrationStudioView({
       const built = await extractAnchorFromFile(file, config.cleaningMode);
       onAnchorChange(built);
       setStatusMessage(
-        `Byte-sliced ${file.name} (${(Math.min(file.size, 6 * 1024 * 1024) / (1024 * 1024)).toFixed(2)} MB probe) → ${built.anchorDurationSec}s Canonical Anchor.`
+        `${built.probedBytes < file.size ? 'Byte-sliced' : 'Decoded'} ${file.name} (${(built.probedBytes / (1024 * 1024)).toFixed(2)} MB ${built.probedBytes < file.size ? 'probe' : 'read'}) → ${built.anchorDurationSec}s Canonical Anchor.`
       );
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Unable to decode uploaded audio file.';
@@ -200,6 +226,7 @@ export function NarrationStudioView({
 
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      micStreamRef.current = stream;
       recordedChunksRef.current = [];
       const recorder = new MediaRecorder(stream);
       mediaRecorderRef.current = recorder;
@@ -210,6 +237,7 @@ export function NarrationStudioView({
 
       recorder.onstop = async () => {
         stream.getTracks().forEach((t) => t.stop());
+        micStreamRef.current = null;
         setIsExtracting(true);
         try {
           const blob = new Blob(recordedChunksRef.current, { type: recorder.mimeType || 'audio/webm' });
@@ -251,84 +279,16 @@ export function NarrationStudioView({
     }
   };
 
-  const handleNormalizeScript = () => {
-    const parsed = parseManuscriptToChunks(manuscript);
-    setChunks(parsed);
-    setExportResult(null);
-    setMasteredWaveform([]);
-    setStatusMessage(
-      `Parsed manuscript into ${parsed.length} deterministic chunks with abbreviation & number expansions.`
-    );
-  };
+  const handleNormalizeScript = () => session.normalizeManuscript();
 
-  const handleSynthesizeAll = async () => {
-    if (!anchor || chunks.length === 0) return;
-    setIsSynthesizing(true);
-    setSynthProgress(0);
-    setExportResult(null);
-    setStatusMessage(null);
-
-    const updated = chunks.map((c) => ({ ...c, status: 'pending' as NormalizedScriptChunk['status'] }));
-    setChunks(updated);
-
-    // Strict concurrency = 1 (PenguinCut §3 VRAM & Buffer Discipline)
-    for (let i = 0; i < updated.length; i++) {
-      updated[i] = { ...updated[i], status: 'synthesizing' };
-      setChunks([...updated]);
-
-      // Yield briefly to keep UI responsive between deterministic synthesis chunks
-      await new Promise((r) => setTimeout(r, 25));
-
-      try {
-        const { pcm, metrics } = synthesizeZeroDriftChunk(
-          updated[i],
-          anchor,
-          config,
-          sharedAudioPool
-        );
-        updated[i] = {
-          ...updated[i],
-          status: 'mastered',
-          pcm,
-          metrics,
-        };
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : 'Synthesis chunk error';
-        updated[i] = {
-          ...updated[i],
-          status: 'error',
-          errorMessage: msg,
-        };
-        onDiagnosticEvent({
-          id: `diag-${Date.now()}`,
-          timestamp: new Date().toLocaleTimeString(),
-          severity: 'Critical',
-          stage: 'Stage 2 · Stateless Synthesis',
-          message: `Chunk #${i + 1} synthesis failed: ${msg}`,
-          suggestedFix: 'Verify chunk word count stays within 30-second pooled buffer capacity.',
-        });
-      }
-
-      setPoolStats(sharedAudioPool.getStats());
-      setSynthProgress(Math.round(((i + 1) / updated.length) * 100));
-      setChunks([...updated]);
-    }
-
-    // Build stitched preview waveform
-    const stitched = stitchChunksWithCrossfadeAndRoomTone(
-      updated,
-      TARGET_SAMPLE_RATE,
-      config.crossfadeMs,
-      config.comfortNoiseDbfs
-    );
-    setMasteredWaveform(computeWaveformPeaks(stitched.pcm, 160));
-    setIsSynthesizing(false);
-    setStatusMessage(
-      `Synthesized & mastered ${updated.filter((c) => c.status === 'mastered').length} chunks strictly against Canonical Anchor (${anchor.medianF0Hz} Hz).`
-    );
+  const handleSynthesizeAll = () => {
+    // A recording or extraction in flight would swap the anchor mid-run; wait for it.
+    if (isRecording || isExtracting) return;
+    void session.synthesizeAll();
   };
 
   const handleExportAudiobook = async () => {
+    if (isSynthesizing) return;
     const masteredChunks = chunks.filter((c) => c.status === 'mastered' && c.pcm);
     if (masteredChunks.length === 0) return;
 
@@ -369,8 +329,18 @@ export function NarrationStudioView({
             'Automatic fallback to lossless OPFS PCM WAV completed cleanly with zero dropped audio.',
         });
       }
+      if (res.chapterWarning) {
+        onDiagnosticEvent({
+          id: `diag-${Date.now()}-chapters`,
+          timestamp: new Date().toLocaleTimeString(),
+          severity: 'Moderate',
+          stage: 'Stage 4 · Chapter Markers',
+          message: res.chapterWarning,
+          suggestedFix: 'The audio exported correctly; re-export, or add chapters with an external tagger.',
+        });
+      }
       setStatusMessage(
-        `Exported ${res.fileName} (${(res.bytesWritten / 1024).toFixed(1)} KB, ${res.chapters.length} chapter markers${res.usedOpfs ? ', written to OPFS' : ''}).`
+        `Exported ${res.fileName} (${(res.bytesWritten / 1024).toFixed(1)} KB, ${res.chapters.length} chapter markers${res.chaptersEmbedded ? ' embedded' : ''}${res.usedOpfs ? ', written to OPFS' : ''}).`
       );
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Export stream failed';
@@ -429,7 +399,7 @@ export function NarrationStudioView({
           <button
             type="button"
             onClick={handleSynthesizeAll}
-            disabled={isSynthesizing || !anchor || chunks.length === 0}
+            disabled={isSynthesizing || isRecording || isExtracting || !anchor || chunks.length === 0}
             className="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium text-white bg-blue-700 rounded-lg hover:bg-blue-800 disabled:opacity-60 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
             <Play className="w-4 h-4" />
@@ -497,7 +467,7 @@ export function NarrationStudioView({
               <button
                 type="button"
                 onClick={() => fileInputRef.current?.click()}
-                disabled={isExtracting}
+                disabled={isExtracting || isSynthesizing}
                 className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-800 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors whitespace-nowrap cursor-pointer"
               >
                 <Upload className="w-3.5 h-3.5" />
@@ -507,7 +477,7 @@ export function NarrationStudioView({
               <button
                 type="button"
                 onClick={handleToggleMicRecord}
-                disabled={isExtracting}
+                disabled={isExtracting || isSynthesizing}
                 className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap cursor-pointer ${
                   isRecording
                     ? 'bg-red-700 text-white border-red-700 hover:bg-red-800'
@@ -544,7 +514,7 @@ export function NarrationStudioView({
                   <button
                     key={preset.id}
                     type="button"
-                    disabled={isExtracting}
+                    disabled={isExtracting || isSynthesizing}
                     onClick={() => handleLoadDemoReference(preset.id)}
                     className={`px-2.5 py-1.5 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap truncate cursor-pointer ${
                       anchor?.sourceStyle === preset.id
@@ -633,7 +603,8 @@ export function NarrationStudioView({
               <button
                 type="button"
                 onClick={handleNormalizeScript}
-                className="px-3.5 py-1.5 text-xs font-medium text-slate-800 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                disabled={isSynthesizing}
+                className="px-3.5 py-1.5 text-xs font-medium text-slate-800 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
               >
                 Normalize & Parse Chunks
               </button>
@@ -809,7 +780,7 @@ export function NarrationStudioView({
             <button
               type="button"
               onClick={handleExportAudiobook}
-              disabled={isExporting || masteredCount === 0}
+              disabled={isExporting || isSynthesizing || masteredCount === 0}
               className="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium text-white bg-slate-900 rounded-lg hover:bg-slate-800 disabled:opacity-50 transition-colors whitespace-nowrap cursor-pointer"
             >
               <FileAudio className="w-4 h-4" />

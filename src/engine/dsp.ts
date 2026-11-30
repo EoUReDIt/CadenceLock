@@ -8,16 +8,20 @@ import { SharedChunkBufferPool } from './bufferPool';
 
 export const TARGET_SAMPLE_RATE = 48000;
 
+/** Makes anchor ids unique even when two anchors are built in the same millisecond. */
+let anchorSequence = 0;
+
 /**
  * Computes normalized waveform peaks for canvas visualization.
  */
 export function computeWaveformPeaks(pcm: Float32Array, bins = 140): number[] {
   const peaks: number[] = new Array(bins).fill(0);
   if (pcm.length === 0) return peaks;
-  const step = Math.max(1, Math.floor(pcm.length / bins));
+  // Proportional bin boundaries: every sample falls in exactly one bin, so trailing samples
+  // are never dropped, and inputs shorter than `bins` are spread across all bins.
   for (let i = 0; i < bins; i++) {
-    const start = i * step;
-    const end = Math.min(pcm.length, start + step);
+    const start = Math.floor((i * pcm.length) / bins);
+    const end = Math.max(start + 1, Math.floor(((i + 1) * pcm.length) / bins));
     let maxVal = 0;
     for (let j = start; j < end; j++) {
       const a = Math.abs(pcm[j]);
@@ -77,17 +81,25 @@ export function detectPitchYin(
       cmndf[tau] = runningSum > 1e-12 ? (diff[tau] * tau) / runningSum : 1;
 
       if (tau >= minLag && cmndf[tau] < threshold) {
-        while (tau + 1 <= maxLag && cmndf[tau + 1] < cmndf[tau]) {
-          tau++;
+        // Descend to the local minimum. cmndf[tau + 1] must be computed for THIS frame
+        // before it is compared: the buffer is reused across frames, and comparing against
+        // a stale value stopped the descent early, picking too short a lag (F0 read high).
+        while (tau + 1 <= maxLag) {
+          const next = tau + 1;
           let s2 = 0;
-          const lim2 = frameSize - tau;
+          const lim2 = frameSize - next;
           for (let j = 0; j < lim2; j += 2) {
-            const delta = pcm[offset + j] - pcm[offset + j + tau];
+            const delta = pcm[offset + j] - pcm[offset + j + next];
             s2 += delta * delta;
           }
-          diff[tau] = s2;
+          diff[next] = s2;
           runningSum += s2;
-          cmndf[tau] = runningSum > 1e-12 ? (diff[tau] * tau) / runningSum : 1;
+          cmndf[next] = runningSum > 1e-12 ? (diff[next] * next) / runningSum : 1;
+          if (cmndf[next] < cmndf[tau]) {
+            tau = next;
+          } else {
+            break; // cmndf[tau + 1] is fresh, so parabolic interpolation below is valid
+          }
         }
         bestLag = tau;
         break;
@@ -410,7 +422,7 @@ export function buildCanonicalAnchorFromPcm(
   const timbreEmbedding = extractTimbreEmbedding(masteredAnchor, sampleRate);
 
   return {
-    id: `anchor-${Date.now()}`,
+    id: `anchor-${Date.now()}-${++anchorSequence}`,
     sourceName,
     sourceStyle,
     originalDurationSec: Number(originalDurationSec.toFixed(2)),
@@ -431,21 +443,77 @@ export function buildCanonicalAnchorFromPcm(
 }
 
 /**
+ * Re-cleans an existing anchor's source window with a different cleaning mode, keeping its
+ * provenance (name, style, original duration and slice offset). Called when the Reference
+ * Pre-Cleaning decision changes so the live anchor reflects the approved mode.
+ */
+export function rebuildAnchorWithCleaning(
+  anchor: CanonicalAnchor,
+  cleaningMode: PipelineConfig['cleaningMode']
+): CanonicalAnchor {
+  const rebuilt = buildCanonicalAnchorFromPcm(
+    anchor.rawPreviewPcm,
+    anchor.sampleRate,
+    anchor.sourceName,
+    anchor.sourceStyle,
+    cleaningMode
+  );
+  return {
+    ...rebuilt,
+    // rawPreviewPcm is already the selected window, so keep the original file offsets.
+    originalDurationSec: anchor.originalDurationSec,
+    sliceStartSec: anchor.sliceStartSec,
+    rawPreviewPcm: anchor.rawPreviewPcm,
+  };
+}
+
+/** Leading bytes read from an uploaded file before decoding (PenguinCut §1 byte slicing). */
+export const MAX_PROBE_BYTES = 6 * 1024 * 1024;
+/** Largest file decoded whole when the leading slice alone cannot be decoded. */
+export const MAX_FULL_DECODE_BYTES = 64 * 1024 * 1024;
+
+/**
+ * Decodes an uploaded reference by its leading MAX_PROBE_BYTES slice. MP4/MOV/M4A files
+ * from phones often store the `moov` index at the END of the file, so the leading slice
+ * alone is undecodable; in that case the whole file is decoded instead, up to
+ * MAX_FULL_DECODE_BYTES, beyond which a clear, actionable error is thrown.
+ */
+export async function decodeReferenceFile<T>(
+  file: Blob,
+  decode: (buffer: ArrayBuffer) => Promise<T>
+): Promise<{ decoded: T; probedBytes: number; usedFullFile: boolean }> {
+  if (file.size <= MAX_PROBE_BYTES) {
+    return { decoded: await decode(await file.arrayBuffer()), probedBytes: file.size, usedFullFile: false };
+  }
+  try {
+    const slice = await file.slice(0, MAX_PROBE_BYTES).arrayBuffer();
+    return { decoded: await decode(slice), probedBytes: MAX_PROBE_BYTES, usedFullFile: false };
+  } catch (sliceErr) {
+    if (file.size > MAX_FULL_DECODE_BYTES) {
+      const mb = (file.size / (1024 * 1024)).toFixed(0);
+      throw new Error(
+        `Could not decode the first ${MAX_PROBE_BYTES / (1024 * 1024)} MB of this ${mb} MB file (its audio index is ` +
+          `probably at the end). Trim it to a short clip or convert it to WAV/MP3, then upload again.`,
+        { cause: sliceErr }
+      );
+    }
+    return { decoded: await decode(await file.arrayBuffer()), probedBytes: file.size, usedFullFile: true };
+  }
+}
+
+/**
  * Reads only the leading byte slice (up to 6 MB) of a large uploaded audio/video file
- * via File.slice() before Web Audio decoding — mirroring PenguinCut §1 byte slicing.
+ * via File.slice() before Web Audio decoding — mirroring PenguinCut §1 byte slicing —
+ * and falls back to a whole-file decode for containers indexed at the end.
  */
 export async function extractAnchorFromFile(
   file: File,
   cleaningMode: PipelineConfig['cleaningMode']
-): Promise<CanonicalAnchor> {
-  const maxProbeBytes = 6 * 1024 * 1024; // 6 MB window
-  const slicedBlob = file.size > maxProbeBytes ? file.slice(0, maxProbeBytes) : file;
-  const arrayBuffer = await slicedBlob.arrayBuffer();
-
+): Promise<CanonicalAnchor & { probedBytes: number }> {
   const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
   const ctx = new AudioCtx({ sampleRate: TARGET_SAMPLE_RATE });
   try {
-    const decoded = await ctx.decodeAudioData(arrayBuffer.slice(0));
+    const { decoded, probedBytes } = await decodeReferenceFile(file, (buf) => ctx.decodeAudioData(buf));
     // Downmix to mono Float32Array
     const len = decoded.length;
     const mono = new Float32Array(len);
@@ -456,7 +524,8 @@ export async function extractAnchorFromFile(
         mono[i] += ch[i] / channels;
       }
     }
-    return buildCanonicalAnchorFromPcm(mono, decoded.sampleRate, file.name, 'uploaded', cleaningMode);
+    const anchor = buildCanonicalAnchorFromPcm(mono, decoded.sampleRate, file.name, 'uploaded', cleaningMode);
+    return { ...anchor, probedBytes };
   } finally {
     await ctx.close();
   }
@@ -552,9 +621,89 @@ export function generateDemoReferenceVoice(
 }
 
 /**
+ * WSOLA (Waveform-Similarity Overlap-Add) time stretch: changes duration by `stretch`
+ * without changing pitch. Each analysis frame is shifted by up to ±half the longest
+ * expected pitch period so it lines up in phase with the natural continuation of the
+ * previous frame, which keeps periodic (voiced) signals coherent across frame joins.
+ */
+function wsolaTimeStretch(pcm: Float32Array, sampleRate: number, stretch: number): Float32Array {
+  const outLen = Math.max(1, Math.round(pcm.length * stretch));
+  const frame = Math.max(64, Math.round(sampleRate * 0.03));
+  const hopOut = Math.floor(frame / 2);
+  const hopIn = hopOut / stretch;
+  const tolerance = Math.ceil(sampleRate / 75 / 2); // half the period of the lowest F0
+  const corrLen = hopOut; // overlap region that has to match
+  const corrStride = 3;
+  const deltaStride = 2;
+
+  const out = new Float32Array(outLen);
+  const weight = new Float32Array(outLen);
+  const window = new Float32Array(frame);
+  for (let i = 0; i < frame; i++) window[i] = 0.5 * (1 - Math.cos((2 * Math.PI * i) / frame));
+  const at = (i: number) => (i >= 0 && i < pcm.length ? pcm[i] : 0);
+
+  let prevStart = 0;
+  for (let k = 0; k * hopOut < outLen; k++) {
+    let start = Math.round(k * hopIn);
+    if (k > 0) {
+      // Natural continuation of the previously chosen frame.
+      const target = prevStart + hopOut;
+      let best = start;
+      let bestScore = -Infinity;
+      for (let d = -tolerance; d <= tolerance; d += deltaStride) {
+        const cand = start + d;
+        let score = 0;
+        for (let j = 0; j < corrLen; j += corrStride) score += at(cand + j) * at(target + j);
+        if (score > bestScore) {
+          bestScore = score;
+          best = cand;
+        }
+      }
+      start = best;
+    }
+    const outPos = k * hopOut;
+    for (let i = 0; i < frame && outPos + i < outLen; i++) {
+      out[outPos + i] += at(start + i) * window[i];
+      weight[outPos + i] += window[i];
+    }
+    prevStart = start;
+  }
+
+  // Normalize by the summed window so edges are neither faded in nor left silent.
+  for (let i = 0; i < outLen; i++) {
+    if (weight[i] > 1e-3) out[i] /= weight[i];
+  }
+  return out;
+}
+
+/**
+ * Shifts pitch by `factor` (e.g. 0.9 = 10% lower) while keeping the exact sample count:
+ * WSOLA-stretch the duration by `factor` (pitch unchanged), then resample back to the
+ * original length (pitch × factor, duration restored).
+ */
+export function pitchShiftPreservingDuration(
+  pcm: Float32Array,
+  sampleRate: number,
+  factor: number
+): Float32Array {
+  if (factor === 1 || pcm.length === 0) return pcm;
+  const stretched = wsolaTimeStretch(pcm, sampleRate, factor);
+  const out = new Float32Array(pcm.length);
+  const last = stretched.length - 1;
+  for (let i = 0; i < out.length; i++) {
+    const src = Math.min(last, i * factor);
+    const i0 = Math.floor(src);
+    const i1 = Math.min(last, i0 + 1);
+    const frac = src - i0;
+    out[i] = stretched[i0] + (stretched[i1] - stretched[i0]) * frac;
+  }
+  return out;
+}
+
+/**
  * SoundTools.io Pattern: Pitch-Contour Baseline Stabilizer.
- * Detects chunk F0 deviation from the Canonical Anchor and smoothly resamples/biases
- * pitch back inside the ±maxDriftHz stability corridor.
+ * Detects chunk F0 deviation from the Canonical Anchor and shifts pitch back toward the
+ * target (duration preserved) inside the ±maxDriftHz stability corridor.
  */
 export function stabilizePitchBaseline(
   pcm: Float32Array,
@@ -568,27 +717,23 @@ export function stabilizePitchBaseline(
     return { stabilized: pcm, measuredF0Hz: medianF0Hz };
   }
 
-  // Compute gentle pitch correction ratio toward target baseline
+  // Gentle correction ratio toward the target baseline (at most ±14–16%)
   const ratio = Math.max(0.86, Math.min(1.16, targetF0Hz / Math.max(70, medianF0Hz)));
-  const out = new Float32Array(pcm.length);
-
-  // Overlap-add granular pitch-preserving length stabilization
-  const grainSize = Math.floor(sampleRate * 0.028);
-  const hopOut = Math.floor(grainSize / 2);
-  for (let pos = 0; pos + grainSize < pcm.length; pos += hopOut) {
-    for (let i = 0; i < grainSize; i++) {
-      const w = 0.5 * (1 - Math.cos((2 * Math.PI * i) / (grainSize - 1)));
-      const srcIdx = pos + i * ratio;
-      const idx0 = Math.floor(srcIdx);
-      const frac = srcIdx - idx0;
-      const s0 = idx0 >= 0 && idx0 < pcm.length ? pcm[idx0] : 0;
-      const s1 = idx0 + 1 >= 0 && idx0 + 1 < pcm.length ? pcm[idx0 + 1] : 0;
-      out[pos + i] += (s0 + (s1 - s0) * frac) * w;
-    }
-  }
-
+  const out = pitchShiftPreservingDuration(pcm, sampleRate, ratio);
   const remeasured = detectPitchYin(out, sampleRate).medianF0Hz;
   return { stabilized: out, measuredF0Hz: remeasured };
+}
+
+/**
+ * Split frequency of the de-esser's one-pole low-pass. Chosen so that the coefficient at
+ * 48 kHz is exactly the previously hard-coded 0.62 (fc = -ln(0.38)·48000 / 2π ≈ 7.39 kHz),
+ * keeping 48 kHz output bit-identical while other rates now split at the same frequency.
+ */
+export const DE_ESSER_SPLIT_HZ = (-Math.log(1 - 0.62) * 48000) / (2 * Math.PI);
+
+/** One-pole low-pass coefficient a = 1 − e^(−2π·fc/fs) for the de-esser split. */
+export function deEsserLowpassCoeff(sampleRate: number): number {
+  return 1 - Math.exp((-2 * Math.PI * DE_ESSER_SPLIT_HZ) / sampleRate);
 }
 
 /**
@@ -608,10 +753,10 @@ export function masterChunkChain(
   const out = new Float32Array(pcm.length);
   out.set(pcm);
 
-  // 1. Optional 6.2 kHz gentle de-esser (dynamic high-frequency taming)
+  // 1. Optional gentle de-esser (dynamic high-frequency taming above the split frequency)
   if (enableDeEsser) {
     let lpPrev = 0;
-    const lpCoeff = 0.62;
+    const lpCoeff = deEsserLowpassCoeff(sampleRate);
     for (let i = 0; i < out.length; i++) {
       const x = out[i];
       const low = lpPrev + lpCoeff * (x - lpPrev);
@@ -768,7 +913,9 @@ export function synthesizeZeroDriftChunk(
       measuredLufs: lufs,
       truePeakDbtp,
       cosineSimilarity: Number(cosineSimilarity.toFixed(4)),
-      estimatedWpm: actualWpm,
+      // Report the pace actually rendered: the duration clamp can change it for very short or
+      // very long chunks, and the WPM gate must not pass on the requested pace alone.
+      estimatedWpm: Number(((words / durationSec) * 60).toFixed(1)),
       durationSec: Number(durationSec.toFixed(2)),
       processingMs,
     },
@@ -794,15 +941,14 @@ export function stitchChunksWithCrossfadeAndRoomTone(
   const fadeSamples = Math.floor((crossfadeMs / 1000) * sampleRate);
   const noiseAmp = Math.pow(10, comfortNoiseDbfs / 20);
 
-  // Calculate exact total sample length
+  // Calculate exact total sample length. Chunks are laid end-to-end (each fades in/out over its
+  // own edges against the room-tone bed) with no overlap, so this must mirror the cursor advance
+  // below exactly — subtracting a crossfade here clipped the final chunk's fade-out tail.
   let totalSamples = 0;
   for (let i = 0; i < ready.length; i++) {
     const len = ready[i].pcm!.length;
     const pauseSamples = i < ready.length - 1 ? Math.floor((ready[i].pauseAfterMs / 1000) * sampleRate) : 0;
     totalSamples += len + pauseSamples;
-    if (i > 0 && pauseSamples === 0) {
-      totalSamples -= Math.min(fadeSamples, len);
-    }
   }
 
   const out = new Float32Array(totalSamples);
