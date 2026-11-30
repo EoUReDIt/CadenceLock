@@ -1,4 +1,4 @@
-import { useCallback, useState } from 'react';
+import { lazy, Suspense, useCallback, useState } from 'react';
 import {
   AlertOctagon,
   AudioWaveform,
@@ -23,10 +23,20 @@ import type {
   VoiceDriftVerificationReport,
 } from './engine/types';
 import { NarrationStudioView } from './components/NarrationStudioView';
-import { DecisionCardsView } from './components/DecisionCardsView';
-import { ActionPlanView } from './components/ActionPlanView';
-import { VerificationSuiteView } from './components/VerificationSuiteView';
-import { BugTriageView } from './components/BugTriageView';
+
+// Secondary workspaces are code-split so the studio (the landing view) loads first.
+const DecisionCardsView = lazy(() =>
+  import('./components/DecisionCardsView').then((m) => ({ default: m.DecisionCardsView }))
+);
+const ActionPlanView = lazy(() =>
+  import('./components/ActionPlanView').then((m) => ({ default: m.ActionPlanView }))
+);
+const VerificationSuiteView = lazy(() =>
+  import('./components/VerificationSuiteView').then((m) => ({ default: m.VerificationSuiteView }))
+);
+const BugTriageView = lazy(() =>
+  import('./components/BugTriageView').then((m) => ({ default: m.BugTriageView }))
+);
 
 type WorkspaceTab = 'studio' | 'decisions' | 'plan' | 'verification' | 'bugs';
 
@@ -290,6 +300,9 @@ export default function App() {
 
         {/* Active Workspace Viewport */}
         <main className="flex-1 w-full max-w-[1280px] mx-auto px-5 py-7 lg:px-8 lg:py-8">
+          <Suspense
+            fallback={<p className="text-sm text-slate-500 py-10 text-center">Loading workspace…</p>}
+          >
           {activeTab === 'studio' && (
             <NarrationStudioView
               config={config}
@@ -334,6 +347,7 @@ export default function App() {
               onClearEvents={() => setRuntimeEvents([])}
             />
           )}
+          </Suspense>
         </main>
       </div>
     </div>

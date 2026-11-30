@@ -1,5 +1,4 @@
-import { ArrayBufferTarget, Muxer, StreamTarget } from 'mp4-muxer';
-import { Mp3Encoder } from '@breezystack/lamejs';
+// Encoder libraries are loaded on demand so they stay out of the initial bundle.
 import type { ExportChapterMarker, ExportResult, PipelineConfig } from './types';
 import { SharedChunkBufferPool } from './bufferPool';
 import { encodePcmToWavBlob, TARGET_SAMPLE_RATE } from './dsp';
@@ -114,6 +113,7 @@ async function encodePcmToMp3Blob(
   bitrateKbps: number,
   onProgress?: (pct: number) => void
 ): Promise<Blob> {
+  const { Mp3Encoder } = await import('@breezystack/lamejs');
   const mp3Encoder = new Mp3Encoder(1, sampleRate, bitrateKbps);
   const blockSize = 1152;
   const int16Block = new Int16Array(blockSize);
@@ -274,6 +274,7 @@ export async function exportAudiobookStream(
     usedOpfs = false;
   }
 
+  const { ArrayBufferTarget, Muxer, StreamTarget } = await import('mp4-muxer');
   const arrayBufferTarget = new ArrayBufferTarget();
   const opfsWriter = opfsWritable !== null ? createSerialPositionalWriter(opfsWritable) : null;
   const target =
