@@ -289,6 +289,9 @@ export function NarrationStudioView({
   };
 
   const handleNormalizeScript = () => {
+    // The synthesis loop rewrites `chunks` after every chunk; re-parsing mid-run would be
+    // silently overwritten by the old script, so wait for synthesis to finish.
+    if (isSynthesizing) return;
     const parsed = parseManuscriptToChunks(manuscript);
     setChunks(parsed);
     setExportResult(null);
@@ -299,7 +302,8 @@ export function NarrationStudioView({
   };
 
   const handleSynthesizeAll = async () => {
-    if (!anchor || chunks.length === 0) return;
+    // A recording or extraction in flight would swap the anchor mid-run; wait for it.
+    if (!anchor || chunks.length === 0 || isRecording || isExtracting) return;
     setIsSynthesizing(true);
     setSynthProgress(0);
     setExportResult(null);
@@ -366,6 +370,7 @@ export function NarrationStudioView({
   };
 
   const handleExportAudiobook = async () => {
+    if (isSynthesizing) return;
     const masteredChunks = chunks.filter((c) => c.status === 'mastered' && c.pcm);
     if (masteredChunks.length === 0) return;
 
@@ -476,7 +481,7 @@ export function NarrationStudioView({
           <button
             type="button"
             onClick={handleSynthesizeAll}
-            disabled={isSynthesizing || !anchor || chunks.length === 0}
+            disabled={isSynthesizing || isRecording || isExtracting || !anchor || chunks.length === 0}
             className="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium text-white bg-blue-700 rounded-lg hover:bg-blue-800 disabled:opacity-60 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
             <Play className="w-4 h-4" />
@@ -544,7 +549,7 @@ export function NarrationStudioView({
               <button
                 type="button"
                 onClick={() => fileInputRef.current?.click()}
-                disabled={isExtracting}
+                disabled={isExtracting || isSynthesizing}
                 className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-800 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors whitespace-nowrap cursor-pointer"
               >
                 <Upload className="w-3.5 h-3.5" />
@@ -554,7 +559,7 @@ export function NarrationStudioView({
               <button
                 type="button"
                 onClick={handleToggleMicRecord}
-                disabled={isExtracting}
+                disabled={isExtracting || isSynthesizing}
                 className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap cursor-pointer ${
                   isRecording
                     ? 'bg-red-700 text-white border-red-700 hover:bg-red-800'
@@ -591,7 +596,7 @@ export function NarrationStudioView({
                   <button
                     key={preset.id}
                     type="button"
-                    disabled={isExtracting}
+                    disabled={isExtracting || isSynthesizing}
                     onClick={() => handleLoadDemoReference(preset.id)}
                     className={`px-2.5 py-1.5 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap truncate cursor-pointer ${
                       anchor?.sourceStyle === preset.id
@@ -680,7 +685,8 @@ export function NarrationStudioView({
               <button
                 type="button"
                 onClick={handleNormalizeScript}
-                className="px-3.5 py-1.5 text-xs font-medium text-slate-800 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                disabled={isSynthesizing}
+                className="px-3.5 py-1.5 text-xs font-medium text-slate-800 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
               >
                 Normalize & Parse Chunks
               </button>
@@ -856,7 +862,7 @@ export function NarrationStudioView({
             <button
               type="button"
               onClick={handleExportAudiobook}
-              disabled={isExporting || masteredCount === 0}
+              disabled={isExporting || isSynthesizing || masteredCount === 0}
               className="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium text-white bg-slate-900 rounded-lg hover:bg-slate-800 disabled:opacity-50 transition-colors whitespace-nowrap cursor-pointer"
             >
               <FileAudio className="w-4 h-4" />

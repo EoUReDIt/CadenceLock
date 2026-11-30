@@ -38,4 +38,4 @@ The improvement cycle runs the same way: find areas to improve, plan them in `PL
 - Browser smoke test: run `npx vite --port 3123`, then use Playwright to click Normalize → Synthesize Narration → Export and check for console errors. Headless Chromium has no AAC, so the export comes out as `.wav`. That is expected.
 
 ## Next step
-Bugs BUG-01 to BUG-11 and IMP-01 to IMP-06 are all done. Start a fresh sweep of the UI components (`src/components/*`) and `verification.ts`, which have had the least review so far.
+BUG-01 to BUG-13 and IMP-01 to IMP-06 are done. Candidate next item: keep the synthesis queue alive across tab switches (the proposal is in `PLAN.md`, under Bug Cycle 3). After that, sweep `DecisionCardsView`, `ActionPlanView` and `BugTriageView`.

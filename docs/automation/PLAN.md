@@ -82,6 +82,26 @@ The fix landed as planned, with tests in `tests/waveformPeaks.test.ts`.
 
 Use bin boundaries `floor(i·len/bins)` so every sample falls in exactly one bin. Test with a peak in the last sample and with lengths below and above `bins`.
 
+## Bug Cycle 3: UI sweep
+
+| ID | Severity | Area | Status |
+|----|----------|------|--------|
+| BUG-12 | Medium | `WaveformCanvas.tsx`: bars overflowed narrow canvases and never redrew on resize | Fixed |
+| BUG-13 | Medium | `NarrationStudioView.tsx`: actions left enabled during synthesis corrupted state | Fixed |
+
+### BUG-12: Waveform cut off on phones
+- **Symptom:** On an iPhone 13 the canvas is 300 px wide, but 140 bars at a fixed 2 px gap and a 2 px minimum width need 560 px. Only the first ~75 bars were drawn. The canvas was drawn once and never redrawn when it was resized.
+- **Fix:** `computeBarLayout()` in `src/components/waveformLayout.ts` gives every bar an equal slot, shrinking the gap from 2 px to 1 px or 0 on narrow canvases. A `ResizeObserver` triggers a redraw.
+- **Tests:** `tests/waveformLayout.test.ts`. A Playwright screenshot at iPhone 13 size shows the full waveform.
+
+### BUG-13: Studio actions racing synthesis
+- **Symptom:** Clicking Normalize during synthesis had its new parse overwritten when synthesis finished. In the Playwright run, a 1-sentence script came back as the old 7 rows. Loading a new reference mid-run left the remaining chunks synthesized against the old anchor, while the UI showed the new one. Export could start on a half-finished run.
+- **Fix:** While synthesis runs, Normalize, the reference loaders (upload, mic and presets) and Export are disabled, with guards in the handlers too. Synthesize is disabled while a recording or extraction is in flight. Without that, a running recording could never be stopped, because the mic button is now disabled during synthesis.
+- **Verification:** A Playwright run checked that all of these buttons are disabled mid-synthesis, and that a re-parse afterwards keeps the new script.
+
+### Noticed, not fixed: proposal
+- Switching tabs mid-synthesis unmounts the studio. The loop keeps running, but its results are lost. Proposal: move the synthesis queue state up into `App.tsx`, or a store, so it survives navigation. This is a larger refactor, so it is left for review.
+
 ## Improvement Cycle
 
 | ID | Area | Status |
