@@ -1,4 +1,5 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
+import { computeBarLayout } from './waveformLayout';
 
 interface WaveformCanvasProps {
   peaks: number[];
@@ -16,13 +17,25 @@ export function WaveformCanvas({
   label,
 }: WaveformCanvasProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const [cssWidth, setCssWidth] = useState(0);
+
+  // Redraw whenever the canvas is resized (rotation, sidebar toggle, window resize).
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas || typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver((entries) => {
+      setCssWidth(Math.round(entries[0].contentRect.width));
+    });
+    observer.observe(canvas);
+    return () => observer.disconnect();
+  }, []);
 
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
     const dpr = window.devicePixelRatio || 1;
-    const rect = canvas.getBoundingClientRect();
-    const width = Math.max(240, rect.width);
+    const width = cssWidth || canvas.getBoundingClientRect().width;
+    if (width <= 0) return;
 
     canvas.width = Math.floor(width * dpr);
     canvas.height = Math.floor(height * dpr);
@@ -44,24 +57,23 @@ export function WaveformCanvas({
 
     if (peaks.length === 0) return;
 
-    const barGap = 2;
-    const barWidth = Math.max(2, (width - barGap * (peaks.length - 1)) / peaks.length);
+    const { slot, barWidth } = computeBarLayout(width, peaks.length);
     const playedIdx = Math.floor(progress * peaks.length);
 
     for (let i = 0; i < peaks.length; i++) {
       const amp = Math.max(0.05, Math.min(1, peaks[i]));
       const barHeight = amp * (height - 14);
-      const x = i * (barWidth + barGap);
+      const x = i * slot;
       const y = midY - barHeight / 2;
 
       ctx.fillStyle = progress > 0 && i <= playedIdx ? '#0F172A' : accentColor;
       ctx.globalAlpha = progress > 0 && i <= playedIdx ? 0.95 : 0.78;
       ctx.beginPath();
-      ctx.roundRect(x, y, barWidth, barHeight, 1.5);
+      ctx.roundRect(x, y, barWidth, barHeight, Math.min(1.5, barWidth / 2));
       ctx.fill();
     }
     ctx.globalAlpha = 1;
-  }, [peaks, height, accentColor, progress]);
+  }, [peaks, height, accentColor, progress, cssWidth]);
 
   return (
     <div className="w-full">
