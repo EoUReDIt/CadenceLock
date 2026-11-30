@@ -54,11 +54,12 @@ CadenceLock unifies a live client-side audio studio with an interactive architec
 ### 3. Pooled Memory Discipline & Stall Recovery (`src/engine/bufferPool.ts`)
 - `SharedChunkBufferPool` pre-allocates a single reused `Float32Array` workspace (`30 s @ 48 kHz ≈ 5.49 MB`) borrowed and released via `try / finally`.
 - Every native WebCodecs `AudioData` handle is wrapped in `trackAudioDataLifecycle()` to guarantee immediate `.close()` after submission and track a live leak counter.
-- `withStallWatchdog()` enforces a **6,000 ms** idle timeout on hardware decode/inference sessions, cleanly disposing hung sessions before stepping down the fallback ladder:
-  1. **Tier 1:** Browser WebGPU (`onnxruntime-web` / `Transformers.js` ready)
-  2. **Tier 2:** Local Native Daemon (`127.0.0.1` CUDA / Apple Silicon MPS companion)
-  3. **Tier 3:** Browser CPU (Quantized WASM SIMD)
-  4. **Tier 4:** Optional Cloud BYOK endpoint
+- `withStallWatchdog()` enforces a **6,000 ms** idle timeout, cleanly disposing a hung session and raising a typed `StallTimeoutError`. Today it is exercised by the `verify:audio-pipeline-fallback` gate.
+- **Planned: inference fallback ladder.** No neural inference backend is wired in yet: synthesis currently runs a deterministic DSP voice simulator conditioned on the Canonical Anchor, and the *Inference Tier* decision is recorded but not yet acted on. The planned ladder, with the watchdog stepping down on a stall, is:
+  1. **Tier 1 (planned):** Browser WebGPU (`onnxruntime-web` / `Transformers.js`)
+  2. **Tier 2 (planned):** Local Native Daemon (`127.0.0.1` CUDA / Apple Silicon MPS companion)
+  3. **Tier 3 (planned):** Browser CPU (Quantized WASM SIMD)
+  4. **Tier 4 (planned):** Optional Cloud BYOK endpoint
 
 ### 4. Multi-Format Streaming Export (`src/engine/audioExporter.ts`)
 | Format | Encoder / Muxer | Target Profile | Storage Path |

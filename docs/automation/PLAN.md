@@ -116,11 +116,21 @@ Use bin boundaries `floor(i·len/bins)` so every sample falls in exactly one bin
 
 | DOC-01 | Low | `README.md`: anchor length ("8–15 s") and "crossfades" did not match the engine; structure listing was stale | Fixed |
 
-### Noticed, not fixed: needs a product decision
-- **The Inference Tier setting has no effect.** `config.inferenceTier` and `localDaemonUrl` are read only by the Decisions screen. The README's four-tier fallback ladder (WebGPU → local daemon → WASM → cloud BYOK) has no backend behind it. The stall watchdog is exercised only by the verification harness, and synthesis is a deterministic DSP simulator. Options: (a) mark the ladder in the README as planned, or (b) build a real inference adapter interface with the watchdog wired in. This decision belongs to the owner.
+### Owner decisions (2026-11-30), both implemented
+| ID | Area | Status |
+|----|------|--------|
+| IMP-07 | Keep the synthesis run and its results across tab switches | Done |
+| DOC-02 | Mark the inference fallback ladder and the Inference Tier setting as planned | Done |
 
-### Noticed, not fixed: proposal
-- Switching tabs mid-synthesis unmounts the studio. The loop keeps running, but its results are lost. Proposal: move the synthesis queue state up into `App.tsx`, or a store, so it survives navigation. This is a larger refactor, so it is left for review.
+**IMP-07:** The narration session (manuscript, chunk queue, run, last export and status) moved from `NarrationStudioView` into `useSynthesisSession`, which `App` owns, so it survives the studio unmounting. The loop itself is now a pure, cancellable engine function, `runSynthesisQueue()` in `src/engine/synthesisQueue.ts`.
+- **New hazard and its guard:** Because the queue now outlives the studio, the voice or a mastering setting can change on the Decisions tab during a run. A run generation counter cancels the run whenever the anchor or an audio-affecting setting (`synthesisConfigKey`) changes, so no stale result is ever published. The user sees "Synthesis stopped …", and the queue resets. Export format and inference tier do not invalidate the queue.
+- **Tests:** `tests/synthesisQueue.test.ts` covers ordering and progress, cancellation mid-run, a failing chunk, and the config key.
+- **Playwright:**
+  - Switching tabs mid-run still ends with 7 of 7 chunks mastered.
+  - Switching to Podcast mid-run stops the run and resets the queue. Re-running then masters every chunk at −16 LUFS.
+  - The BUG-13, BUG-14 and BUG-15 probes still pass.
+
+**DOC-02:** The README now states that no neural inference backend is wired in yet: synthesis is a deterministic DSP voice simulator, and the four-tier ladder is labelled *planned*. The Inference Tier decision card's rationale and the Compute Tier readout also say "planned".
 
 ## Improvement Cycle
 

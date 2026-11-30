@@ -10,7 +10,7 @@ Use this to pick the work up in a fresh session if usage ran out.
 ## How to verify
 ```bash
 bun install
-npm run verify   # tsc + 63 unit tests + both quality gates
+npm run verify   # tsc + 77 unit tests + both quality gates
 npm run build
 ```
 Tests use `node:test` through `tsx` (`npm test` → `tsx --test tests/*.test.ts`), with no extra dependencies. Write each new test in `tests/<module>.test.ts` and import from `../src/...ts`.
@@ -38,4 +38,4 @@ The improvement cycle runs the same way: find areas to improve, plan them in `PL
 - Browser smoke test: run `npx vite --port 3123`, then use Playwright to click Normalize → Synthesize Narration → Export and check for console errors. Headless Chromium has no AAC, so the export comes out as `.wav`. That is expected.
 
 ## Next step
-BUG-01 to BUG-15, DOC-01 and IMP-01 to IMP-06 are done. Two items wait on the owner (see `PLAN.md`): keeping the synthesis queue alive across tab switches, and the Inference Tier setting that has no effect. Otherwise, the sweep found nothing more to fix.
+All planned work is done: BUG-01 to BUG-15, DOC-01 and DOC-02, and IMP-01 to IMP-07. The PR is marked ready for review once CI is green. The only remaining manual check is an `.m4b`/`.m4a` export in desktop Chrome, which has an AAC encoder; confirm that the chapters appear. The next major feature, when the owner wants it, is a real inference adapter behind the planned tier ladder.
