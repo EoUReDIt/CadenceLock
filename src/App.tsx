@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertOctagon,
   AudioWaveform,
@@ -9,6 +9,7 @@ import {
   X,
 } from 'lucide-react';
 import { DEFAULT_PIPELINE_CONFIG } from './data/blueprintData';
+import { rebuildAnchorWithCleaning } from './engine/dsp';
 import type {
   CanonicalAnchor,
   DecisionCardId,
@@ -67,6 +68,15 @@ export default function App() {
   const [driftReport, setDriftReport] = useState<VoiceDriftVerificationReport | null>(null);
   const [fallbackReport, setFallbackReport] = useState<FallbackVerificationReport | null>(null);
   const [runtimeEvents, setRuntimeEvents] = useState<RuntimeDiagnosticEvent[]>([]);
+
+  // Re-clean the live anchor when the Reference Pre-Cleaning decision changes, so the studio
+  // and verification gates use the approved mode instead of the one it was extracted with.
+  const appliedCleaningMode = useRef(config.cleaningMode);
+  useEffect(() => {
+    if (appliedCleaningMode.current === config.cleaningMode) return;
+    appliedCleaningMode.current = config.cleaningMode;
+    setAnchor((prev) => (prev ? rebuildAnchorWithCleaning(prev, config.cleaningMode) : prev));
+  }, [config.cleaningMode]);
 
   const handleSelectOption = useCallback((cardId: DecisionCardId, value: string) => {
     setConfig((prev) => {

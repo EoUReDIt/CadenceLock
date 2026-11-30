@@ -32,6 +32,7 @@ import {
 } from '../engine/dsp';
 import {
   DEFAULT_SAMPLE_MANUSCRIPT,
+  invalidateSynthesizedChunks,
   parseManuscriptToChunks,
 } from '../engine/scriptNormalizer';
 import { sharedAudioPool } from '../engine/bufferPool';
@@ -96,6 +97,20 @@ export function NarrationStudioView({
   useEffect(() => {
     void probeBrowserAudioCapabilities().then(setCaps);
   }, []);
+
+  // Audio synthesized against a previous anchor must not stay "mastered" or be exported
+  // under a new voice: reset the queue whenever the Canonical Anchor is replaced.
+  const anchorIdRef = useRef<string | undefined>(anchor?.id);
+  useEffect(() => {
+    if (anchorIdRef.current === anchor?.id) return;
+    const hadAnchor = anchorIdRef.current !== undefined;
+    anchorIdRef.current = anchor?.id;
+    if (!hadAnchor) return;
+    setChunks((prev) => invalidateSynthesizedChunks(prev));
+    setExportResult(null);
+    setMasteredWaveform([]);
+    setSynthProgress(0);
+  }, [anchor?.id]);
 
   // Each export holds a Blob URL to the full audiobook; release it when replaced or unmounted.
   useEffect(() => {

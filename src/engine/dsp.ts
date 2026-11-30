@@ -8,6 +8,9 @@ import { SharedChunkBufferPool } from './bufferPool';
 
 export const TARGET_SAMPLE_RATE = 48000;
 
+/** Makes anchor ids unique even when two anchors are built in the same millisecond. */
+let anchorSequence = 0;
+
 /**
  * Computes normalized waveform peaks for canvas visualization.
  */
@@ -419,7 +422,7 @@ export function buildCanonicalAnchorFromPcm(
   const timbreEmbedding = extractTimbreEmbedding(masteredAnchor, sampleRate);
 
   return {
-    id: `anchor-${Date.now()}`,
+    id: `anchor-${Date.now()}-${++anchorSequence}`,
     sourceName,
     sourceStyle,
     originalDurationSec: Number(originalDurationSec.toFixed(2)),
@@ -436,6 +439,31 @@ export function buildCanonicalAnchorFromPcm(
     timbreEmbedding,
     waveformPeaks: computeWaveformPeaks(masteredAnchor, 140),
     extractedAt: new Date().toLocaleTimeString(),
+  };
+}
+
+/**
+ * Re-cleans an existing anchor's source window with a different cleaning mode, keeping its
+ * provenance (name, style, original duration and slice offset). Called when the Reference
+ * Pre-Cleaning decision changes so the live anchor reflects the approved mode.
+ */
+export function rebuildAnchorWithCleaning(
+  anchor: CanonicalAnchor,
+  cleaningMode: PipelineConfig['cleaningMode']
+): CanonicalAnchor {
+  const rebuilt = buildCanonicalAnchorFromPcm(
+    anchor.rawPreviewPcm,
+    anchor.sampleRate,
+    anchor.sourceName,
+    anchor.sourceStyle,
+    cleaningMode
+  );
+  return {
+    ...rebuilt,
+    // rawPreviewPcm is already the selected window, so keep the original file offsets.
+    originalDurationSec: anchor.originalDurationSec,
+    sliceStartSec: anchor.sliceStartSec,
+    rawPreviewPcm: anchor.rawPreviewPcm,
   };
 }
 

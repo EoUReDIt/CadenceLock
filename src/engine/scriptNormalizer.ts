@@ -247,3 +247,19 @@ In 2026, her team replaced fragile autoregressive voice chains with stateless ca
 When the long-form audiobook reached 1200 sentences, naive browser pipelines collapsed under unreleased frame buffers. By reusing a single pooled Float32Array workspace and streaming AAC frames straight to origin-private storage, memory remained flat from the first syllable to the last.
 
 Nothing drifted, nothing clipped, and the narrator sounded identical at minute ninety as at second one.`;
+
+/**
+ * Marks every synthesized chunk as pending again, dropping its audio and metrics. Used when
+ * the Canonical Anchor changes: audio rendered against the previous voice must not be
+ * shown as mastered or exported under the new one.
+ */
+export function invalidateSynthesizedChunks(chunks: NormalizedScriptChunk[]): NormalizedScriptChunk[] {
+  if (!chunks.some((c) => c.status !== 'pending' || c.pcm || c.metrics)) return chunks;
+  return chunks.map((c) => ({
+    ...c,
+    status: 'pending',
+    pcm: undefined,
+    metrics: undefined,
+    errorMessage: undefined,
+  }));
+}

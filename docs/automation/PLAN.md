@@ -99,6 +99,21 @@ Use bin boundaries `floor(i·len/bins)` so every sample falls in exactly one bin
 - **Fix:** While synthesis runs, Normalize, the reference loaders (upload, mic and presets) and Export are disabled, with guards in the handlers too. Synthesize is disabled while a recording or extraction is in flight. Without that, a running recording could never be stopped, because the mic button is now disabled during synthesis.
 - **Verification:** A Playwright run checked that all of these buttons are disabled mid-synthesis, and that a re-parse afterwards keeps the new script.
 
+| ID | Severity | Area | Status |
+|----|----------|------|--------|
+| BUG-14 | High | `NarrationStudioView.tsx`: chunks stayed "mastered" in the old voice after the anchor changed | Fixed |
+| BUG-15 | Medium | `App.tsx`: changing the Reference Pre-Cleaning decision never re-cleaned the live anchor | Fixed |
+
+### BUG-14: Stale voice after a reference change
+- **Symptom:** After a synthesis run, loading the Noisy Memo voice (~131 Hz) left row 1 showing "Mastered · 143.51 Hz", and Export stayed enabled. The export would have shipped audio in the previous voice.
+- **Fix:** When `anchor.id` changes, `invalidateSynthesizedChunks()` resets every chunk to pending and drops its audio and metrics, and the previous export and the stitched waveform are cleared. Anchor ids now include a sequence number, so two anchors built in the same millisecond can no longer collide.
+- **Tests:** `tests/anchorChange.test.ts`. A Playwright run showed the rows reading "Queued" and Export disabled after the voice change.
+
+### BUG-15: Cleaning decision not applied to the live anchor
+- **Symptom:** The README says a decision change "immediately reconfigures the live studio", but the anchor kept the cleaning mode it was extracted with. The studio and the verification gates kept using it.
+- **Fix:** `rebuildAnchorWithCleaning()` re-cleans the anchor's stored source window and keeps its original file offsets. `App.tsx` applies it whenever `config.cleaningMode` changes.
+- **Verification:** A unit test, plus a Playwright run in which the de-reverb readout went from −11.4 dB to −4.2 dB after switching to Light Studio Cleanup.
+
 ### Noticed, not fixed: proposal
 - Switching tabs mid-synthesis unmounts the studio. The loop keeps running, but its results are lost. Proposal: move the synthesis queue state up into `App.tsx`, or a store, so it survives navigation. This is a larger refactor, so it is left for review.
 
