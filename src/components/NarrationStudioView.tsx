@@ -12,29 +12,19 @@ import {
   Volume2,
 } from 'lucide-react';
 import type {
-  BufferPoolStats,
   CanonicalAnchor,
   ExportProfile,
-  ExportResult,
-  NormalizedScriptChunk,
   PipelineConfig,
   RuntimeDiagnosticEvent,
 } from '../engine/types';
 import {
   buildCanonicalAnchorFromPcm,
-  computeWaveformPeaks,
   encodePcmToWavBlob,
   extractAnchorFromFile,
   generateDemoReferenceVoice,
   stitchChunksWithCrossfadeAndRoomTone,
-  synthesizeZeroDriftChunk,
   TARGET_SAMPLE_RATE,
 } from '../engine/dsp';
-import {
-  DEFAULT_SAMPLE_MANUSCRIPT,
-  invalidateSynthesizedChunks,
-  parseManuscriptToChunks,
-} from '../engine/scriptNormalizer';
 import { sharedAudioPool } from '../engine/bufferPool';
 import {
   exportAudiobookStream,
@@ -42,6 +32,7 @@ import {
   type EncoderCapabilityProbe,
 } from '../engine/audioExporter';
 import { WaveformCanvas } from './WaveformCanvas';
+import type { SynthesisSession } from './useSynthesisSession';
 
 interface NarrationStudioViewProps {
   config: PipelineConfig;
@@ -50,6 +41,8 @@ interface NarrationStudioViewProps {
   onSelectExportProfile: (profile: ExportProfile) => void;
   onDiagnosticEvent: (event: RuntimeDiagnosticEvent) => void;
   onOpenDecisions: () => void;
+  /** Session state owned by App so synthesis survives switching tabs. */
+  session: SynthesisSession;
 }
 
 const EXPORT_FORMAT_OPTIONS: { profile: ExportProfile; label: string; buttonLabel: string }[] = [
@@ -67,24 +60,29 @@ export function NarrationStudioView({
   onSelectExportProfile,
   onDiagnosticEvent,
   onOpenDecisions,
+  session,
 }: NarrationStudioViewProps) {
-  const [manuscript, setManuscript] = useState(DEFAULT_SAMPLE_MANUSCRIPT);
-  const [chunks, setChunks] = useState<NormalizedScriptChunk[]>(() =>
-    parseManuscriptToChunks(DEFAULT_SAMPLE_MANUSCRIPT)
-  );
+  const {
+    manuscript,
+    setManuscript,
+    chunks,
+    isSynthesizing,
+    synthProgress,
+    masteredWaveform,
+    exportResult,
+    setExportResult,
+    poolStats,
+    setPoolStats,
+    statusMessage,
+    setStatusMessage,
+  } = session;
   const [isExtracting, setIsExtracting] = useState(false);
   const [isRecording, setIsRecording] = useState(false);
-  const [isSynthesizing, setIsSynthesizing] = useState(false);
-  const [synthProgress, setSynthProgress] = useState(0);
   const [isExporting, setIsExporting] = useState(false);
   const [exportProgress, setExportProgress] = useState(0);
   const [liveQueueDepth, setLiveQueueDepth] = useState(0);
-  const [exportResult, setExportResult] = useState<ExportResult | null>(null);
-  const [masteredWaveform, setMasteredWaveform] = useState<number[]>([]);
   const [playingId, setPlayingId] = useState<string | null>(null);
-  const [poolStats, setPoolStats] = useState<BufferPoolStats>(() => sharedAudioPool.getStats());
   const [caps, setCaps] = useState<EncoderCapabilityProbe | null>(null);
-  const [statusMessage, setStatusMessage] = useState<string | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const audioPlayerRef = useRef<HTMLAudioElement | null>(null);
@@ -97,28 +95,6 @@ export function NarrationStudioView({
   useEffect(() => {
     void probeBrowserAudioCapabilities().then(setCaps);
   }, []);
-
-  // Audio synthesized against a previous anchor must not stay "mastered" or be exported
-  // under a new voice: reset the queue whenever the Canonical Anchor is replaced.
-  const anchorIdRef = useRef<string | undefined>(anchor?.id);
-  useEffect(() => {
-    if (anchorIdRef.current === anchor?.id) return;
-    const hadAnchor = anchorIdRef.current !== undefined;
-    anchorIdRef.current = anchor?.id;
-    if (!hadAnchor) return;
-    setChunks((prev) => invalidateSynthesizedChunks(prev));
-    setExportResult(null);
-    setMasteredWaveform([]);
-    setSynthProgress(0);
-  }, [anchor?.id]);
-
-  // Each export holds a Blob URL to the full audiobook; release it when replaced or unmounted.
-  useEffect(() => {
-    const url = exportResult?.downloadUrl;
-    return () => {
-      if (url) URL.revokeObjectURL(url);
-    };
-  }, [exportResult]);
 
   // Release playback blob URLs and any live microphone capture when leaving the studio.
   useEffect(() => {
@@ -303,85 +279,12 @@ export function NarrationStudioView({
     }
   };
 
-  const handleNormalizeScript = () => {
-    // The synthesis loop rewrites `chunks` after every chunk; re-parsing mid-run would be
-    // silently overwritten by the old script, so wait for synthesis to finish.
-    if (isSynthesizing) return;
-    const parsed = parseManuscriptToChunks(manuscript);
-    setChunks(parsed);
-    setExportResult(null);
-    setMasteredWaveform([]);
-    setStatusMessage(
-      `Parsed manuscript into ${parsed.length} deterministic chunks with abbreviation & number expansions.`
-    );
-  };
+  const handleNormalizeScript = () => session.normalizeManuscript();
 
-  const handleSynthesizeAll = async () => {
+  const handleSynthesizeAll = () => {
     // A recording or extraction in flight would swap the anchor mid-run; wait for it.
-    if (!anchor || chunks.length === 0 || isRecording || isExtracting) return;
-    setIsSynthesizing(true);
-    setSynthProgress(0);
-    setExportResult(null);
-    setStatusMessage(null);
-
-    const updated = chunks.map((c) => ({ ...c, status: 'pending' as NormalizedScriptChunk['status'] }));
-    setChunks(updated);
-
-    // Strict concurrency = 1 (PenguinCut §3 VRAM & Buffer Discipline)
-    for (let i = 0; i < updated.length; i++) {
-      updated[i] = { ...updated[i], status: 'synthesizing' };
-      setChunks([...updated]);
-
-      // Yield briefly to keep UI responsive between deterministic synthesis chunks
-      await new Promise((r) => setTimeout(r, 25));
-
-      try {
-        const { pcm, metrics } = synthesizeZeroDriftChunk(
-          updated[i],
-          anchor,
-          config,
-          sharedAudioPool
-        );
-        updated[i] = {
-          ...updated[i],
-          status: 'mastered',
-          pcm,
-          metrics,
-        };
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : 'Synthesis chunk error';
-        updated[i] = {
-          ...updated[i],
-          status: 'error',
-          errorMessage: msg,
-        };
-        onDiagnosticEvent({
-          id: `diag-${Date.now()}`,
-          timestamp: new Date().toLocaleTimeString(),
-          severity: 'Critical',
-          stage: 'Stage 2 · Stateless Synthesis',
-          message: `Chunk #${i + 1} synthesis failed: ${msg}`,
-          suggestedFix: 'Verify chunk word count stays within 30-second pooled buffer capacity.',
-        });
-      }
-
-      setPoolStats(sharedAudioPool.getStats());
-      setSynthProgress(Math.round(((i + 1) / updated.length) * 100));
-      setChunks([...updated]);
-    }
-
-    // Build stitched preview waveform
-    const stitched = stitchChunksWithCrossfadeAndRoomTone(
-      updated,
-      TARGET_SAMPLE_RATE,
-      config.crossfadeMs,
-      config.comfortNoiseDbfs
-    );
-    setMasteredWaveform(computeWaveformPeaks(stitched.pcm, 160));
-    setIsSynthesizing(false);
-    setStatusMessage(
-      `Synthesized & mastered ${updated.filter((c) => c.status === 'mastered').length} chunks strictly against Canonical Anchor (${anchor.medianF0Hz} Hz).`
-    );
+    if (isRecording || isExtracting) return;
+    void session.synthesizeAll();
   };
 
   const handleExportAudiobook = async () => {

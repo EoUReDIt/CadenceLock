@@ -24,6 +24,7 @@ import type {
   VoiceDriftVerificationReport,
 } from './engine/types';
 import { NarrationStudioView } from './components/NarrationStudioView';
+import { useSynthesisSession } from './components/useSynthesisSession';
 
 // Secondary workspaces are code-split so the studio (the landing view) loads first.
 const DecisionCardsView = lazy(() =>
@@ -142,6 +143,9 @@ export default function App() {
   const handleDiagnosticEvent = useCallback((event: RuntimeDiagnosticEvent) => {
     setRuntimeEvents((prev) => [event, ...prev].slice(0, 25));
   }, []);
+
+  // Owned here (not in the studio) so a synthesis run and its results survive tab switches.
+  const synthesisSession = useSynthesisSession(config, anchor, handleDiagnosticEvent);
 
   const activeNav = NAV_ITEMS.find((item) => item.id === activeTab) ?? NAV_ITEMS[0];
   const approvedCount = Object.values(approvals).filter((a) => a.approved).length;
@@ -321,6 +325,7 @@ export default function App() {
               onSelectExportProfile={(profile) => handleSelectOption('encoding_target', profile)}
               onDiagnosticEvent={handleDiagnosticEvent}
               onOpenDecisions={() => setActiveTab('decisions')}
+              session={synthesisSession}
             />
           )}
 
