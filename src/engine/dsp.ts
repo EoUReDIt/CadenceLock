@@ -14,10 +14,11 @@ export const TARGET_SAMPLE_RATE = 48000;
 export function computeWaveformPeaks(pcm: Float32Array, bins = 140): number[] {
   const peaks: number[] = new Array(bins).fill(0);
   if (pcm.length === 0) return peaks;
-  const step = Math.max(1, Math.floor(pcm.length / bins));
+  // Proportional bin boundaries: every sample falls in exactly one bin, so trailing samples
+  // are never dropped, and inputs shorter than `bins` are spread across all bins.
   for (let i = 0; i < bins; i++) {
-    const start = i * step;
-    const end = Math.min(pcm.length, start + step);
+    const start = Math.floor((i * pcm.length) / bins);
+    const end = Math.max(start + 1, Math.floor(((i + 1) * pcm.length) / bins));
     let maxVal = 0;
     for (let j = start; j < end; j++) {
       const a = Math.abs(pcm[j]);

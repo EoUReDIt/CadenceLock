@@ -10,7 +10,7 @@ Use this to pick the work up in a fresh session if usage ran out.
 ## How to verify
 ```bash
 bun install
-npm run verify   # tsc + 39 unit tests + both quality gates
+npm run verify   # tsc + 63 unit tests + both quality gates
 npm run build
 ```
 Tests use `node:test` through `tsx` (`npm test` → `tsx --test tests/*.test.ts`), with no extra dependencies. Write each new test in `tests/<module>.test.ts` and import from `../src/...ts`.
@@ -38,4 +38,4 @@ The improvement cycle runs the same way: find areas to improve, plan them in `PL
 - Browser smoke test: run `npx vite --port 3123`, then use Playwright to click Normalize → Synthesize Narration → Export and check for console errors. Headless Chromium has no AAC, so the export comes out as `.wav`. That is expected.
 
 ## Next step
-Start a new bug sweep. Good places to look: `stabilizePitchBaseline` leaves the tail shorter than one grain at zero, and `extractAnchorFromFile` can fail on MP4/MOV files whose `moov` lies beyond the 6 MB probe slice.
+Bugs BUG-01 to BUG-11 and IMP-01 to IMP-06 are all done. Start a fresh sweep of the UI components (`src/components/*`) and `verification.ts`, which have had the least review so far.

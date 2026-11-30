@@ -57,8 +57,8 @@ test (or a probe run) first. Then it was fixed and the test turned green.
 |----|----------|------|--------|
 | BUG-08 | High | `dsp.ts` `stabilizePitchBaseline`: the "correction" moved pitch away from the target | Fixed |
 | BUG-09 | High | `dsp.ts` `detectPitchYin`: a stale buffer read biased F0 upward by up to ~11% | Fixed |
-| BUG-10 | Medium | `dsp.ts` `extractAnchorFromFile`: an MP4/MOV with `moov` after the 6 MB probe slice cannot be decoded | Planned |
-| BUG-11 | Low | `dsp.ts` `computeWaveformPeaks`: trailing samples are dropped when the length is not a multiple of `bins` | Planned |
+| BUG-10 | Medium | `dsp.ts` `extractAnchorFromFile`: an MP4/MOV with `moov` after the 6 MB probe slice cannot be decoded | Fixed |
+| BUG-11 | Low | `dsp.ts` `computeWaveformPeaks`: trailing samples are dropped when the length is not a multiple of `bins` | Fixed |
 
 ### BUG-08: Pitch stabilizer made drift worse
 - **Symptom:** A 170 Hz chunk with a 140 Hz target came out at **89.6 Hz**. The first 6 ms was faded to 13% of the input level, and the last 6 ms was silent. Under Architecture B the voice-drift gate **failed** (±9.2 Hz against the ±8 Hz limit).
@@ -72,10 +72,14 @@ test (or a probe run) first. Then it was fixed and the test turned green.
 - **Fix:** Compute `cmndf[tau + 1]` first, then compare.
 - **Tests:** `tests/pitchDetection.test.ts` checks 80–300 Hz within 1% for sine and harmonic tones, and within the ±2 Hz vibrato depth.
 
-### BUG-10: Plan
+### BUG-10: Fixed
+The fix landed as planned in `decodeReferenceFile()`, with tests in `tests/anchorDecode.test.ts`. The studio status line now reports how many bytes were actually read.
+
 `File.slice(0, 6 MB)` cuts off a trailing `moov`, which is common in phone MP4/MOV recordings, so `decodeAudioData` rejects the slice. If decoding the slice fails and the file is larger than the slice, retry with the whole file up to a 64 MB cap. Above the cap, throw a clear error that tells the user to trim or convert the file. Test with a mocked `AudioContext` whose decode rejects truncated buffers.
 
-### BUG-11: Plan
+### BUG-11: Fixed
+The fix landed as planned, with tests in `tests/waveformPeaks.test.ts`.
+
 Use bin boundaries `floor(i·len/bins)` so every sample falls in exactly one bin. Test with a peak in the last sample and with lengths below and above `bins`.
 
 ## Improvement Cycle
