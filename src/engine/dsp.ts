@@ -794,15 +794,14 @@ export function stitchChunksWithCrossfadeAndRoomTone(
   const fadeSamples = Math.floor((crossfadeMs / 1000) * sampleRate);
   const noiseAmp = Math.pow(10, comfortNoiseDbfs / 20);
 
-  // Calculate exact total sample length
+  // Calculate exact total sample length. Chunks are laid end-to-end (each fades in/out over its
+  // own edges against the room-tone bed) with no overlap, so this must mirror the cursor advance
+  // below exactly — subtracting a crossfade here clipped the final chunk's fade-out tail.
   let totalSamples = 0;
   for (let i = 0; i < ready.length; i++) {
     const len = ready[i].pcm!.length;
     const pauseSamples = i < ready.length - 1 ? Math.floor((ready[i].pauseAfterMs / 1000) * sampleRate) : 0;
     totalSamples += len + pauseSamples;
-    if (i > 0 && pauseSamples === 0) {
-      totalSamples -= Math.min(fadeSamples, len);
-    }
   }
 
   const out = new Float32Array(totalSamples);
